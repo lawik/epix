@@ -10,7 +10,7 @@ defmodule Epix.Lua.Sandbox do
 
   use GenServer
 
-  alias Epix.Lua.{FsApi, GitApi, Runtime}
+  alias Epix.Lua.{Api, FsApi, GitApi, Runtime}
 
   @type tool :: %{description: String.t(), params: [String.t()], code: String.t()}
 
@@ -69,7 +69,8 @@ defmodule Epix.Lua.Sandbox do
        namespaces: opts[:namespaces] || [],
        web: web,
        git: git,
-       fs: fs
+       fs: fs,
+       apis: Api.normalize(opts[:apis])
      }}
   end
 
@@ -124,11 +125,11 @@ defmodule Epix.Lua.Sandbox do
   # `kv` is installed only when a store is configured, `web` only when web is
   # enabled, `git` only when repos are granted, and `fs` only when a root is set;
   # the granted namespaces are snapshotted into each eval. With none of them, the
-  # run gets just `time`.
-  defp lua_ctx(%{store: nil, web: nil, git: nil, fs: nil}), do: nil
+  # run gets just `time`. Host-supplied `Epix.Lua.Api` extensions ride along.
+  defp lua_ctx(%{store: nil, web: nil, git: nil, fs: nil, apis: []}), do: nil
 
-  defp lua_ctx(%{store: store, namespaces: namespaces, web: web, git: git, fs: fs}),
-    do: %{store: store, namespaces: namespaces, web: web, git: git, fs: fs}
+  defp lua_ctx(%{store: store, namespaces: namespaces, web: web, git: git, fs: fs, apis: apis}),
+    do: %{store: store, namespaces: namespaces, web: web, git: git, fs: fs, apis: apis}
 
   defp normalize_params(nil), do: []
   defp normalize_params(params) when is_list(params), do: Enum.map(params, &to_string/1)

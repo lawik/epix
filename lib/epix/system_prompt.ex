@@ -10,10 +10,11 @@ defmodule Epix.SystemPrompt do
     * the function-calling tools you invoke to eval, define, and run Lua.
 
   The `kv`, `web`, `git`, and `fs` sections are included only when those
-  capabilities are enabled for the session.
+  capabilities are enabled for the session. Host-supplied `Epix.Lua.Api`
+  extensions (`:apis`) add their own docs.
   """
 
-  alias Epix.Lua.{BytesApi, FsApi, GitApi, KvApi, TimeApi, WebApi}
+  alias Epix.Lua.{Api, BytesApi, FsApi, GitApi, KvApi, TimeApi, WebApi}
 
   @spec build(keyword()) :: String.t()
   def build(opts \\ []) do
@@ -35,6 +36,7 @@ defmodule Epix.SystemPrompt do
     #{web_section(opts[:web])}
     #{git_section(opts[:git])}
     #{fs_section(opts[:fs])}
+    #{apis_section(opts[:apis])}
     ## Your tools
 
     - `lua_eval(code)` — run a one-shot Lua snippet. Use `return X` to get a value
@@ -113,4 +115,14 @@ defmodule Epix.SystemPrompt do
   end
 
   defp fs_section(_disabled), do: ""
+
+  # Host-supplied `Epix.Lua.Api` extensions document themselves.
+  defp apis_section(apis) when is_list(apis) and apis != [] do
+    case Api.docs(apis) do
+      "" -> ""
+      docs -> "\nThe host also provides:\n\n" <> docs <> "\n"
+    end
+  end
+
+  defp apis_section(_none), do: ""
 end

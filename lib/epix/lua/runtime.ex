@@ -9,15 +9,17 @@ defmodule Epix.Lua.Runtime do
   Results and errors are returned as strings ready to hand back to the model.
   """
 
-  alias Epix.Lua.{BytesApi, FsApi, GitApi, KvApi, TimeApi, WebApi}
+  alias Epix.Lua.{Api, BytesApi, FsApi, GitApi, KvApi, TimeApi, WebApi}
 
   @type result :: {:ok, String.t()} | {:error, String.t()}
   # nil = nothing beyond `time`; otherwise the optionally-present `kv` (store +
   # granted namespaces), `web` (Kagi options), `git` (granted repos), and `fs`
-  # (per-namespace file areas) capabilities for this run.
+  # (per-namespace file areas) capabilities for this run, plus any host-supplied
+  # `Epix.Lua.Api` extensions (`apis`).
   @type ctx ::
           nil
           | %{
+              optional(:apis) => [Api.spec()],
               store: Epix.Store.t() | nil,
               namespaces: [String.t()],
               web: keyword() | nil,
@@ -71,6 +73,7 @@ defmodule Epix.Lua.Runtime do
     |> maybe_install_web(ctx)
     |> maybe_install_git(ctx)
     |> maybe_install_fs(ctx)
+    |> Api.install_all(Map.get(ctx, :apis, []))
   end
 
   defp maybe_install_kv(lua, %{store: store, namespaces: namespaces}) when not is_nil(store),

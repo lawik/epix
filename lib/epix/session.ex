@@ -29,7 +29,7 @@ defmodule Epix.Session do
   }
 
   alias Epix.Loop.Config
-  alias Epix.Lua.{FsApi, GitApi, Sandbox}
+  alias Epix.Lua.{Api, FsApi, GitApi, Sandbox}
   alias Epix.Runner.Ctx
   alias ReqLLM.Context
 
@@ -65,6 +65,9 @@ defmodule Epix.Session do
   bare repo per namespace under a root dir — by passing the root path, e.g.
   `fs: "/var/epix/fs"`; see `Epix.Lua.FsApi`). Both `:git` and `:fs` are backed by
   the `git` executable and are disabled with a warning when the host has none.
+  `:apis` (host-supplied Lua API tables, a list of `{module, arg}` implementing
+  `Epix.Lua.Api`; installed into every Lua run and documented in the default
+  system prompt).
   `:id` (the session id, default a
   fresh UUID), `:persist` (a base directory; the session is saved to its **own**
   CubDB at `<dir>/<id>` — a separate backend from any kv `:store` — after each run
@@ -158,7 +161,8 @@ defmodule Epix.Session do
           storage: opts[:store] != nil,
           web: is_list(opts[:web]),
           git: caps.git,
-          fs: caps.fs
+          fs: caps.fs,
+          apis: Api.normalize(opts[:apis])
         )
 
     # The session's own storage backend (its own CubDB), separate from any kv.
@@ -516,7 +520,8 @@ defmodule Epix.Session do
         namespaces: opts[:namespaces] || [],
         web: opts[:web],
         git: opts[:git],
-        fs: opts[:fs]
+        fs: opts[:fs],
+        apis: opts[:apis]
       )
 
     pid
