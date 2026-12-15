@@ -33,6 +33,18 @@ defmodule Epix.GitTest do
     test "a non-repo directory is not a repo", %{tmp_dir: tmp} do
       refute Git.repo?(Path.join(tmp, "nope"))
     end
+
+    test "init reports git's failure instead of raising", %{tmp_dir: tmp} do
+      # A regular file where a parent directory should be: git cannot create the repo.
+      blocker = Path.join(tmp, "a-file")
+      File.write!(blocker, "")
+      git_dir = Path.join(blocker, "repo.git")
+
+      assert {:error, {:git, status, message}} = Git.init(git_dir)
+      assert status > 0
+      assert message =~ "repo.git"
+      refute Git.repo?(git_dir)
+    end
   end
 
   describe "commit/5 — first commit" do
@@ -142,6 +154,156 @@ defmodule Epix.GitTest do
 
       assert {:ok, ^advanced} = Git.resolve(git_dir, "main")
     end
+
+    test "a ref locked by another writer is a :conflict until the lock is gone",
+         %{git_dir: git_dir} do
+      {:ok, base} = Git.commit(git_dir, "main", [{:put, "a", "1"}], "base")
+      lock = lock_ref!(git_dir, "main")
+
+      assert {:error, :conflict} = Git.commit(git_dir, "main", [{:put, "b", "2"}], "blocked")
+      assert {:ok, ^base} = Git.resolve(git_dir, "main")
+
+      File.rm!(lock)
+      assert {:ok, _} = Git.commit(git_dir, "main", [{:put, "b", "2"}], "unblocked")
+      assert {:ok, "2"} = Git.read(git_dir, "main", "b")
+    end
+  end
+
+  describe "commit/5 — rejected change-sets leave the branch untouched" do
+    setup %{git_dir: git_dir} do
+      {:ok, base} =
+        Git.commit(git_dir, "main", [{:put, "a.txt", "1"}, {:put, "dir/b.txt", "2"}], "base")
+
+      %{base: base}
+    end
+
+    test "paths git refuses (traversal, .git, empty segments) are a git error",
+         %{git_dir: git_dir, base: base} do
+      for path <- ["../escape", "dir/../../escape", ".git/hooks/post-checkout", "a//b"] do
+        assert {:error, {:git, status, message}} =
+                 Git.commit(git_dir, "main", [{:put, path, "x"}], "bad path")
+
+        assert status > 0
+        assert message =~ "Invalid path"
+      end
+
+      assert {:ok, ^base} = Git.resolve(git_dir, "main")
+    end
+
+    test "a failing later change aborts the earlier ones too", %{git_dir: git_dir, base: base} do
+      changes = [{:put, "new.txt", "x"}, {:rm, "a.txt"}, {:rm, "ghost"}]
+      assert {:error, :not_found} = Git.commit(git_dir, "main", changes, "partial")
+
+      assert {:ok, ^base} = Git.resolve(git_dir, "main")
+      assert {:error, :not_found} = Git.read(git_dir, "main", "new.txt")
+      assert {:ok, "1"} = Git.read(git_dir, "main", "a.txt")
+    end
+
+    test "sources outside the repository are :not_found", %{git_dir: git_dir, base: base} do
+      for change <- [{:rm, "../a.txt"}, {:mv, "../a.txt", "b"}, {:cp, "../a.txt", "b"}] do
+        assert {:error, :not_found} = Git.commit(git_dir, "main", [change], "escape")
+      end
+
+      assert {:ok, ^base} = Git.resolve(git_dir, "main")
+    end
+
+    test "an unresolvable base is a git error", %{git_dir: git_dir, base: base} do
+      assert {:error, {:git, _status, message}} =
+               Git.commit(git_dir, "main", [{:put, "c", "3"}], "x", base: "nope")
+
+      assert message =~ "nope"
+      assert {:ok, ^base} = Git.resolve(git_dir, "main")
+    end
+
+    test "a base that names a tree rather than a commit is rejected",
+         %{git_dir: git_dir, base: base} do
+      {:ok, tree} = Git.resolve(git_dir, "main^{tree}")
+
+      for not_a_commit <- [tree, "main:dir"] do
+        assert {:error, {:git, _status, message}} =
+                 Git.commit(git_dir, "main", [{:put, "c", "3"}], "x", base: not_a_commit)
+
+        assert message =~ "commit"
+      end
+
+      assert {:ok, ^base} = Git.resolve(git_dir, "main")
+    end
+
+    test "a base whose objects are missing (as in a partial clone) is a git error",
+         %{git_dir: git_dir, tmp_dir: tmp} do
+      missing_blob = String.duplicate("2", 40)
+      partial = commit_raw_tree!(git_dir, "partial", [{"100644", "lost.txt", missing_blob}], tmp)
+
+      assert {:error, {:git, _status, message}} =
+               Git.commit(git_dir, "partial", [{:put, "new.txt", "x"}], "on partial")
+
+      assert message =~ "lost.txt"
+      assert {:ok, ^partial} = Git.resolve(git_dir, "partial")
+    end
+  end
+
+  describe "commit/5 — change sources are exact paths" do
+    setup %{git_dir: git_dir} do
+      {:ok, tip} =
+        Git.commit(git_dir, "main", [{:put, "dir/x.txt", "X"}, {:put, "a.txt", "A"}], "seed")
+
+      %{tip: tip}
+    end
+
+    # As pathspecs, a directory or a glob would match other files, and the first
+    # match used to be moved or copied in silence.
+    for change <- [
+          {:mv, "dir", "moved"},
+          {:cp, "dir", "copied"},
+          {:rm, "dir"},
+          {:mv, "?.txt", "z"},
+          {:cp, "*.txt", "z"}
+        ] do
+      test "#{inspect(change)} is refused and the branch is unchanged",
+           %{git_dir: git_dir, tip: tip} do
+        assert {:error, :not_found} =
+                 Git.commit(git_dir, "main", [unquote(Macro.escape(change))], "x")
+
+        assert {:ok, ^tip} = Git.resolve(git_dir, "main")
+      end
+    end
+
+    test "a file named like a glob is still found literally", %{git_dir: git_dir} do
+      {:ok, _} = Git.commit(git_dir, "main", [{:put, "[a].txt", "brackets"}], "odd name")
+      {:ok, _} = Git.commit(git_dir, "main", [{:mv, "[a].txt", "plain.txt"}], "rename")
+      assert {:ok, "brackets"} = Git.read(git_dir, "main", "plain.txt")
+      assert {:ok, "A"} = Git.read(git_dir, "main", "a.txt")
+    end
+  end
+
+  describe "revs that look like options" do
+    setup %{git_dir: git_dir, tmp_dir: tmp} do
+      {:ok, _} = Git.commit(git_dir, "main", [{:put, "a.txt", "A"}], "one")
+      {:ok, _} = Git.commit(git_dir, "main", [{:put, "a.txt", "B"}], "two")
+      %{target: Path.join(tmp, "written-by-git.txt")}
+    end
+
+    test "never reach git as options", %{git_dir: git_dir, target: target} do
+      out = "--output=" <> target
+
+      assert {:error, {:git, _, _}} = Git.diff(git_dir, out, "main")
+      assert {:error, {:git, _, _}} = Git.diff(git_dir, "main~1", out)
+      assert {:error, :not_found} = Git.log(git_dir, out)
+      assert {:error, :not_found} = Git.resolve(git_dir, "--git-dir")
+      assert {:error, :not_found} = Git.read(git_dir, out, "a.txt")
+      assert {:error, :not_found} = Git.stat(git_dir, out, "a.txt")
+      assert {:error, :not_found} = Git.list(git_dir, out)
+      refute Git.exists?(git_dir, out, "a.txt")
+      assert {:error, :not_found} = Git.create_branch(git_dir, "copy", out)
+
+      refute File.exists?(target)
+    end
+
+    test "ordinary revs still work", %{git_dir: git_dir} do
+      assert {:ok, diff} = Git.diff(git_dir, "main~1", "main")
+      assert diff =~ "-A"
+      assert {:ok, [_, _]} = Git.log(git_dir, "main")
+    end
   end
 
   describe "reads" do
@@ -218,6 +380,62 @@ defmodule Epix.GitTest do
       assert diff =~ "top.txt"
       assert diff =~ "+changed"
     end
+
+    test "diff/4 honors :path", %{git_dir: git_dir} do
+      changes = [{:put, "top.txt", "T2"}, {:put, "src/one.ex", "one!"}]
+      {:ok, _} = Git.commit(git_dir, "main", changes, "touch both")
+
+      assert {:ok, diff} = Git.diff(git_dir, "main~1", "main", path: "src")
+      assert diff =~ "src/one.ex"
+      refute diff =~ "top.txt"
+    end
+
+    test "diff/4 of an unknown rev is a git error", %{git_dir: git_dir} do
+      assert {:error, {:git, status, message}} = Git.diff(git_dir, "main", "nope")
+      assert status > 0
+      assert message =~ "nope"
+    end
+
+    test "list of a missing path, a file, or an unknown rev is :not_found", %{git_dir: git_dir} do
+      assert {:error, :not_found} = Git.list(git_dir, "main", "nope")
+      assert {:error, :not_found} = Git.list(git_dir, "main", "top.txt")
+      assert {:error, :not_found} = Git.list(git_dir, "nope")
+    end
+
+    test "log of an unknown rev is :not_found", %{git_dir: git_dir} do
+      assert {:error, :not_found} = Git.log(git_dir, "nope")
+    end
+  end
+
+  describe "submodules" do
+    # Epix.Git never writes gitlinks itself, but a repo a human offers often has them.
+    setup %{git_dir: git_dir, tmp_dir: tmp} do
+      {:ok, _} = Git.commit(git_dir, "main", [{:put, "a.txt", "A"}], "base")
+      {:ok, blob} = Git.resolve(git_dir, "main:a.txt")
+      gitlink = String.duplicate("1", 40)
+
+      commit_raw_tree!(
+        git_dir,
+        "main",
+        [{"100644", "a.txt", blob}, {"160000", "vendor", gitlink}],
+        tmp
+      )
+
+      %{gitlink: gitlink}
+    end
+
+    test "a gitlink lists as a :submodule with its commit and no size",
+         %{git_dir: git_dir, gitlink: gitlink} do
+      for opts <- [[], [recursive: true]] do
+        assert {:ok, entries} = Git.list(git_dir, "main", "", opts)
+        vendor = Enum.find(entries, &(&1.name == "vendor"))
+        assert %{type: :submodule, mode: "160000", sha: ^gitlink, size: nil} = vendor
+      end
+    end
+
+    test "a gitlink is not readable as a file", %{git_dir: git_dir} do
+      assert {:error, :not_found} = Git.read(git_dir, "main", "vendor")
+    end
   end
 
   describe "branches" do
@@ -242,6 +460,19 @@ defmodule Epix.GitTest do
     test "create_branch from an unknown rev is :not_found", %{git_dir: git_dir} do
       assert {:error, :not_found} = Git.create_branch(git_dir, "x", "nope")
     end
+
+    test "a branch name cannot climb out of refs/heads", %{git_dir: git_dir} do
+      {:ok, _} = Git.commit(git_dir, "main", [{:put, "f", "v"}], "base")
+
+      for name <- ["../tags/v1", "../../HEAD"] do
+        assert {:error, _} = Git.create_branch(git_dir, name, "main")
+        assert {:error, _} = Git.commit(git_dir, name, [{:put, "g", "w"}], "escape")
+      end
+
+      assert {:error, :not_found} = Git.resolve(git_dir, "refs/tags/v1")
+      assert {:ok, [%{name: "main"}]} = Git.branches(git_dir)
+      assert {:ok, "ref: refs/heads/main\n"} = File.read(Path.join(git_dir, "HEAD"))
+    end
   end
 
   describe "empty repository" do
@@ -252,5 +483,70 @@ defmodule Epix.GitTest do
     test "branches/1 is empty before the first commit", %{git_dir: git_dir} do
       assert {:ok, []} = Git.branches(git_dir)
     end
+
+    test "log/3 of an unborn branch is :not_found", %{git_dir: git_dir} do
+      assert {:error, :not_found} = Git.log(git_dir, "main")
+    end
+  end
+
+  describe "a directory that is not a repository" do
+    setup %{tmp_dir: tmp} do
+      %{missing: Path.join(tmp, "missing.git")}
+    end
+
+    test "branches/1 and diff/4 report git's error", %{missing: missing} do
+      assert {:error, {:git, _status, message}} = Git.branches(missing)
+      assert message =~ "not a git repository"
+      assert {:error, {:git, _status, _message}} = Git.diff(missing, "main~1", "main")
+    end
+
+    test "reads come back as :not_found", %{missing: missing} do
+      assert {:error, :not_found} = Git.read(missing, "main", "f")
+      assert {:error, :not_found} = Git.resolve(missing, "main")
+      refute Git.exists?(missing, "main", "f")
+    end
+  end
+
+  # Holds `branch`'s ref lock the way a concurrent git writer would. Assumes the
+  # files ref backend (the default), so fail loudly if the ref is not a loose file.
+  defp lock_ref!(git_dir, branch) do
+    ref = Path.join([git_dir, "refs", "heads", branch])
+    assert File.regular?(ref), "expected a loose ref at #{ref}"
+    lock = ref <> ".lock"
+    File.write!(lock, "")
+    lock
+  end
+
+  # Points `branch` at a new commit whose root tree holds exactly `entries`
+  # (`{mode, name, sha}`), whether or not those objects exist. This builds states
+  # Epix.Git cannot produce itself: gitlinks, and blobs missing from a partial clone.
+  defp commit_raw_tree!(git_dir, branch, entries, tmp) do
+    tree =
+      entries
+      |> Enum.sort_by(&elem(&1, 1))
+      |> Enum.map(fn {mode, name, sha} ->
+        [mode, " ", name, 0, Base.decode16!(sha, case: :lower)]
+      end)
+
+    tree_file = Path.join(tmp, "tree-#{System.unique_integer([:positive])}")
+    File.write!(tree_file, tree)
+    tree_sha = git!(git_dir, ["hash-object", "-t", "tree", "-w", tree_file])
+    commit = git!(git_dir, ["commit-tree", tree_sha, "-m", "raw tree"])
+    git!(git_dir, ["update-ref", "refs/heads/" <> branch, commit])
+    commit
+  end
+
+  defp git!(git_dir, args) do
+    env = [
+      {"GIT_CONFIG_GLOBAL", "/dev/null"},
+      {"GIT_CONFIG_SYSTEM", "/dev/null"},
+      {"GIT_AUTHOR_NAME", "test"},
+      {"GIT_AUTHOR_EMAIL", "test@localhost"},
+      {"GIT_COMMITTER_NAME", "test"},
+      {"GIT_COMMITTER_EMAIL", "test@localhost"}
+    ]
+
+    {out, 0} = System.cmd("git", ["--git-dir", git_dir | args], env: env, stderr_to_stdout: true)
+    String.trim(out)
   end
 end

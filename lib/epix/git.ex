@@ -84,6 +84,11 @@ defmodule Epix.Git do
 
   @type error :: {:git, non_neg_integer(), String.t()} | :git_unavailable
 
+  # A rev reaches git as a positional argument, so one starting with "-" would be
+  # read as an option: `--output=<file>` makes log and diff write a file on the
+  # host. No branch, tag or object id starts with "-", so such a rev names nothing.
+  defguardp option_like(rev) when byte_size(rev) > 0 and binary_part(rev, 0, 1) == "-"
+
   # --- availability --------------------------------------------------------
 
   @doc """
@@ -124,6 +129,8 @@ defmodule Epix.Git do
 
   @doc "Resolves a revspec (branch, tag, sha, `HEAD~2`, …) to a full object id."
   @spec resolve(git_dir(), rev()) :: {:ok, sha()} | {:error, :not_found}
+  def resolve(_git_dir, revspec) when option_like(revspec), do: {:error, :not_found}
+
   def resolve(git_dir, revspec) do
     case git(git_dir, ["rev-parse", "--verify", "--quiet", revspec]) do
       {:ok, out} -> {:ok, String.trim(out)}
@@ -142,6 +149,8 @@ defmodule Epix.Git do
 
   @doc "Reads a file's bytes at `rev`, or `{:error, :not_found}` if absent or not a file."
   @spec read(git_dir(), rev(), String.t()) :: {:ok, binary()} | {:error, :not_found}
+  def read(_git_dir, rev, _path) when option_like(rev), do: {:error, :not_found}
+
   def read(git_dir, rev, path) do
     case git(git_dir, ["cat-file", "blob", object(rev, path)]) do
       {:ok, content} -> {:ok, content}
@@ -151,6 +160,8 @@ defmodule Epix.Git do
 
   @doc "Returns true if a file or directory exists at `rev`/`path`."
   @spec exists?(git_dir(), rev(), String.t()) :: boolean()
+  def exists?(_git_dir, rev, _path) when option_like(rev), do: false
+
   def exists?(git_dir, rev, path) do
     match?({:ok, _}, git(git_dir, ["cat-file", "-e", object(rev, path)]))
   end
@@ -158,6 +169,8 @@ defmodule Epix.Git do
   @doc "Returns `{:ok, %{type:, size:}}` for a path at `rev`, or `{:error, :not_found}`."
   @spec stat(git_dir(), rev(), String.t()) ::
           {:ok, %{type: :file | :dir, size: non_neg_integer()}} | {:error, :not_found}
+  def stat(_git_dir, rev, _path) when option_like(rev), do: {:error, :not_found}
+
   def stat(git_dir, rev, path) do
     spec = object(rev, path)
 
@@ -177,7 +190,11 @@ defmodule Epix.Git do
     * `:recursive` — descend into subdirectories (default `false`).
   """
   @spec list(git_dir(), rev(), String.t(), keyword()) :: {:ok, [entry()]} | {:error, :not_found}
-  def list(git_dir, rev, path \\ "", opts \\ []) do
+  def list(git_dir, rev, path \\ "", opts \\ [])
+
+  def list(_git_dir, rev, _path, _opts) when option_like(rev), do: {:error, :not_found}
+
+  def list(git_dir, rev, path, opts) do
     base = normalize(path)
     treeish = if base == "", do: rev, else: object(rev, base)
     args = ["ls-tree", "--long"] ++ recursive_flag(opts) ++ [treeish]
@@ -196,7 +213,11 @@ defmodule Epix.Git do
     * `:path` — only commits touching this path.
   """
   @spec log(git_dir(), rev(), keyword()) :: {:ok, [commit_info()]} | {:error, :not_found}
-  def log(git_dir, rev, opts \\ []) do
+  def log(git_dir, rev, opts \\ [])
+
+  def log(_git_dir, rev, _opts) when option_like(rev), do: {:error, :not_found}
+
+  def log(git_dir, rev, opts) do
     args =
       ["log", "--format=" <> log_format()] ++
         limit_flag(opts) ++ [rev] ++ path_filter(opts)
@@ -209,7 +230,12 @@ defmodule Epix.Git do
 
   @doc "Returns the unified diff between two revs, optionally limited to `:path`."
   @spec diff(git_dir(), rev(), rev(), keyword()) :: {:ok, binary()} | {:error, error()}
-  def diff(git_dir, from, to, opts \\ []) do
+  def diff(git_dir, from, to, opts \\ [])
+
+  def diff(_git_dir, from, to, _opts) when option_like(from) or option_like(to),
+    do: {:error, {:git, 128, "invalid revision: #{if option_like(from), do: from, else: to}"}}
+
+  def diff(git_dir, from, to, opts) do
     git(git_dir, ["diff", from, to] ++ path_filter(opts))
   end
 
@@ -322,21 +348,28 @@ defmodule Epix.Git do
     end
   end
 
-  # Looks up a path's mode + object id in the staging index.
+  # Looks up a file's mode + object id in the staging index. The path is matched
+  # literally and exactly: as a pathspec, a directory or a glob would match other
+  # files, and acting on the first of those would move or copy the wrong file.
   defp staged(git_dir, ctx, path) do
-    case git_index(git_dir, ctx, ["ls-files", "--stage", "--", normalize(path)]) do
-      {:ok, ""} ->
-        {:error, :not_found}
+    path = normalize(path)
+    args = ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", path]
 
-      {:ok, out} ->
-        [meta | _] = String.split(out, "\n", trim: true)
-        [info, _name] = String.split(meta, "\t", parts: 2)
-        [mode, sha, _stage] = String.split(info)
-        {:ok, mode, sha}
-
-      {:error, _} ->
-        {:error, :not_found}
+    with {:ok, out} <- git_index(git_dir, ctx, args),
+         [_ | _] = entries <- String.split(out, "\0", trim: true),
+         {:ok, mode, sha} <- exact_entry(entries, path) do
+      {:ok, mode, sha}
+    else
+      _ -> {:error, :not_found}
     end
+  end
+
+  defp exact_entry(entries, path) do
+    Enum.find_value(entries, :error, fn entry ->
+      [info, name] = String.split(entry, "\t", parts: 2)
+      [mode, sha, _stage] = String.split(info)
+      if name == path, do: {:ok, mode, sha}
+    end)
   end
 
   defp cacheinfo(git_dir, ctx, mode, sha, path) do
@@ -520,8 +553,13 @@ defmodule Epix.Git do
   defp cmd(args, env) do
     System.cmd("git", args, env: @base_env ++ env, stderr_to_stdout: true)
   rescue
+    # Only a missing binary is "unavailable". Bad arguments (a NUL byte in a path
+    # arrives as an ArgumentError) are re-raised for the caller to contain.
     e in ErlangError ->
-      if e.original == :enoent, do: :unavailable, else: reraise(e, __STACKTRACE__)
+      case e do
+        %ErlangError{original: :enoent} -> :unavailable
+        _ -> reraise(e, __STACKTRACE__)
+      end
   end
 
   # `<rev>:<path>` peels a rev to the object at that path; empty path is the root.
