@@ -64,6 +64,18 @@ defmodule Epix.TuiTest do
     end)
   end
 
+  defp page_up(state) do
+    {state, []} = Tui.update({:scroll, :up}, state)
+    state
+  end
+
+  defp with_messages(state, messages), do: %{state | chat: %{state.chat | messages: messages}}
+
+  defp lines_at(state, width, height, messages) do
+    {state, []} = Tui.update({:resize, width, height}, state)
+    state |> with_messages(messages) |> Tui.view() |> texts()
+  end
+
   # Folds pushed Solve updates (as the runtime would) until the predicate holds.
   defp await_until(state, fun, deadline \\ 2_000) do
     if fun.(state) do
@@ -111,6 +123,25 @@ defmodule Epix.TuiTest do
       assert Tui.event_to_msg(%Event.Key{key: :up}, %{}) == {:msg, {:history, :prev}}
       assert Tui.event_to_msg(%Event.Key{key: :down}, %{}) == {:msg, {:history, :next}}
       assert Tui.event_to_msg(%Event.Key{key: :f1}, %{}) == :ignore
+    end
+
+    test "non-ASCII characters are typed as-is" do
+      for char <- ["é", "你", "👍🏽", "A"] do
+        assert Tui.event_to_msg(%Event.Key{key: char, modifiers: []}, %{}) ==
+                 {:msg, {:char, char}}
+      end
+    end
+
+    test "unbound chords, special keys and non-key events are ignored" do
+      # Neither an unbound Ctrl chord nor an Alt chord types its letter.
+      assert Tui.event_to_msg(%Event.Key{key: "x", modifiers: [:ctrl]}, %{}) == :ignore
+      assert Tui.event_to_msg(%Event.Key{key: "x", modifiers: [:alt]}, %{}) == :ignore
+      assert Tui.event_to_msg(%Event.Key{key: :tab}, %{}) == :ignore
+      assert Tui.event_to_msg(%Event.Key{key: :insert}, %{}) == :ignore
+
+      assert Tui.event_to_msg(%Event.Mouse{action: :scroll_up}, %{}) == :ignore
+      assert Tui.event_to_msg(%Event.Focus{action: :lost}, %{}) == :ignore
+      assert Tui.event_to_msg(%Event.Tick{}, %{}) == :ignore
     end
   end
 
@@ -210,6 +241,117 @@ defmodule Epix.TuiTest do
       state = type(state, " ")
       assert {^state, []} = Tui.update(:submit, state)
       assert {_state, [:quit]} = Tui.update(:quit, state)
+    end
+
+    test "delete at the end of the draft is a no-op", %{state: state} do
+      state = type(state, "ab")
+      assert {^state, []} = Tui.update(:delete, state)
+    end
+
+    test "editing moves and deletes by grapheme", %{state: state} do
+      # A skin-toned emoji and a combining accent are one grapheme each.
+      state = type(state, "a")
+      {state, []} = Tui.update({:paste, "👍🏽"}, state)
+      {state, []} = Tui.update({:paste, "é"}, state)
+      assert %{input: "a👍🏽é", cursor: 3} = state
+
+      {state, []} = Tui.update({:move, -1}, state)
+      {state, []} = Tui.update(:backspace, state)
+      assert %{input: "aé", cursor: 1} = state
+
+      {state, []} = Tui.update(:delete, state)
+      assert %{input: "a", cursor: 1} = state
+    end
+
+    test "history keys do nothing without history or outside history browsing", %{
+      state: state
+    } do
+      state = type(state, "draft")
+      assert {^state, []} = Tui.update({:history, :prev}, state)
+      assert {^state, []} = Tui.update({:history, :next}, state)
+    end
+
+    test "history keeps the 100 most recent entries, newest first", %{state: state} do
+      old = for n <- 100..1//-1, do: "h#{n}"
+      state = type(%{state | history: old}, "new")
+      {state, []} = Tui.update(:submit, state)
+
+      assert length(state.history) == 100
+      assert hd(state.history) == "new"
+      assert List.last(state.history) == "h2"
+    end
+
+    test "resubmitting a recalled entry moves it to the front", %{state: state} do
+      state = %{state | history: ["c", "b", "a"]}
+
+      state =
+        Enum.reduce(1..3, state, fn _, state ->
+          {state, []} = Tui.update({:history, :prev}, state)
+          state
+        end)
+
+      assert state.input == "a"
+      {state, []} = Tui.update(:submit, state)
+      assert state.history == ["a", "c", "b"]
+    end
+
+    test "unknown messages and stray infos leave the state unchanged", %{state: state} do
+      state = type(state, "keep")
+      assert Tui.update(:bogus, state) == {state, []}
+      assert Tui.update({:mouse, 3, 4}, state) == {state, []}
+
+      assert Tui.handle_info(:stray, state) == state
+      assert Tui.handle_info({:EXIT, self(), :normal}, state) == state
+      assert Tui.handle_info(%Solve.Message{type: :dispatch, payload: :x}, state) == state
+    end
+  end
+
+  describe "scrolling" do
+    setup do
+      state = start_state(reply_model("unused"))
+      {state, []} = Tui.update({:resize, 40, 10}, state)
+      messages = for n <- 1..20, do: %{role: :user, text: "message number #{n}"}
+      %{state: %{state | chat: %{state.chat | messages: messages}}}
+    end
+
+    test "a page is half the screen height, shown in the status bar", %{state: state} do
+      state = page_up(state)
+      assert state.scroll == 5
+      assert rendered(state) =~ "↑5 · 0tok"
+
+      state = page_up(state)
+      assert state.scroll == 10
+    end
+
+    test "scrolling a transcript that fits on screen does nothing", %{state: state} do
+      state = %{state | chat: %{state.chat | messages: [%{role: :user, text: "short"}]}}
+      state = page_up(state)
+      assert state.scroll == 0
+      refute rendered(state) =~ "↑"
+    end
+
+    test "resizing clamps the offset to what the new size can scroll", %{state: state} do
+      state = state |> page_up() |> page_up()
+      assert state.scroll == 10
+
+      # A still-valid offset survives the resize.
+      {state, []} = Tui.update({:resize, 30, 8}, state)
+      assert state.scroll == 10
+
+      # 20 messages take 40 rows; a 60-row terminal shows them all.
+      {state, []} = Tui.update({:resize, 40, 60}, state)
+      assert state.scroll == 0
+      out = rendered(state)
+      assert out =~ "message number 1\n"
+      assert out =~ "message number 20"
+      refute out =~ "↑"
+    end
+
+    test "submitting jumps back to the live tail", %{state: state} do
+      state = state |> page_up() |> type("next")
+      {state, []} = Tui.update(:submit, state)
+      assert state.scroll == 0
+      assert rendered(state) =~ "message number 20"
     end
   end
 
@@ -419,7 +561,147 @@ defmodule Epix.TuiTest do
     end
   end
 
+  describe "view/1 entries, wrapping and chrome" do
+    setup do
+      %{state: start_state(reply_model("unused"))}
+    end
+
+    test "the status bar names each run status", %{state: state} do
+      for {status, label} <- [
+            idle: "ready",
+            thinking: "thinking…",
+            running_tools: "running tools…"
+          ] do
+        assert rendered(%{state | chat: %{state.chat | status: status}}) =~ " #{label} "
+      end
+    end
+
+    test "the status bar spans the full width and is cut on narrow terminals", %{
+      state: state
+    } do
+      chat = %{state.chat | status: :running_tools, tokens: 12_345}
+
+      for width <- [60, 8] do
+        {state, []} = Tui.update({:resize, width, 5}, %{state | chat: chat})
+        [bar] = state |> Tui.view() |> texts() |> Enum.filter(&(&1 =~ "running"))
+        assert TermUI.Renderer.DisplayWidth.string_width(bar) == width
+      end
+    end
+
+    test "a tool without code shows its header and result only", %{state: state} do
+      entry = %{role: :tool, name: "kv_get", code: nil, result: "v1", ok: true, done: true}
+      lines = state |> with_messages([entry]) |> Tui.view() |> texts()
+
+      assert ["✓ kv_get", "  v1", ""] ==
+               Enum.drop_while(lines, &(&1 != "✓ kv_get")) |> Enum.take(3)
+
+      refute Enum.any?(lines, &(&1 =~ "│"))
+    end
+
+    test "a finished tool with no result shows just its header", %{state: state} do
+      entry = %{role: :tool, name: "kv_put", code: nil, result: nil, ok: true, done: true}
+      lines = state |> with_messages([entry]) |> Tui.view() |> texts()
+
+      assert ["✓ kv_put", ""] == Enum.drop_while(lines, &(&1 != "✓ kv_put")) |> Enum.take(2)
+    end
+
+    test "long tool results are capped at three lines until expanded", %{state: state} do
+      result = Enum.map_join(1..5, "\n", &"out #{&1}")
+      entry = %{role: :tool, name: "t", code: nil, result: result, ok: true, done: true}
+      state = with_messages(state, [entry])
+
+      out = rendered(state)
+      assert out =~ "out 3"
+      refute out =~ "out 4"
+      assert out =~ "  …"
+
+      {state, []} = Tui.update(:toggle_expand, state)
+      out = rendered(state)
+      assert out =~ "out 5"
+      refute out =~ "  …"
+    end
+
+    test "blank lines inside a message are kept", %{state: state} do
+      lines =
+        state |> with_messages([%{role: :user, text: "one\n\ntwo"}]) |> Tui.view() |> texts()
+
+      assert ["» one", "", "two"] == Enum.drop_while(lines, &(&1 != "» one")) |> Enum.take(3)
+    end
+
+    test "a word wider than the row is hard-broken without losing characters", %{
+      state: state
+    } do
+      url = "https://example.com/a/long/path"
+      lines = lines_at(state, 10, 24, [%{role: :user, text: "see " <> url}])
+
+      assert "» see" in lines
+      content = Enum.drop_while(lines, &(&1 != "» see")) |> Enum.drop(1) |> Enum.take(4)
+      assert Enum.join(content) == url
+      for row <- content, do: assert(String.length(row) <= 10)
+    end
+
+    test "a grapheme wider than the whole row is forced onto a row of its own", %{
+      state: state
+    } do
+      # One column cannot hold a two-column character: it must still render
+      # (once, on its own row) rather than loop or vanish.
+      messages = [%{role: :user, text: "你好"}, %{role: :assistant, text: "世界"}]
+      lines = lines_at(state, 1, 24, messages)
+
+      wide = Enum.filter(lines, &(&1 =~ ~r/\p{Han}/u))
+      assert wide == ["你", "好", "世", "界"]
+    end
+
+    test "a markdown span that does not fit the rest of the row moves to the next", %{
+      state: state
+    } do
+      # Four graphemes fit term_ui's count, but "你" needs two columns after "abc".
+      lines = lines_at(state, 4, 24, [%{role: :assistant, text: "abc**你**"}])
+      assert ["abc", "你"] == Enum.drop_while(lines, &(&1 != "abc")) |> Enum.take(2)
+    end
+
+    test "an image with no alt text leaves a blank row inside the message", %{state: state} do
+      body = "above\n\n![](diagram.png)\n\nbelow"
+      lines = state |> with_messages([%{role: :assistant, text: body}]) |> Tui.view() |> texts()
+
+      between = lines |> Enum.drop_while(&(&1 != "above")) |> Enum.drop(1)
+      {gap, ["below" | _]} = Enum.split_while(between, &(&1 != "below"))
+      assert gap != []
+      assert Enum.all?(gap, &(&1 == ""))
+    end
+
+    test "terminals narrower than the tool gutter still show every character", %{
+      state: state
+    } do
+      entry = %{role: :tool, name: "t", code: "ab", result: "xy", ok: true, done: true}
+      out = state |> lines_at(3, 24, [entry]) |> Enum.join("\n")
+
+      for row <- ["│ a", "│ b", "  x", "  y"], do: assert(out =~ row)
+    end
+  end
+
   describe "end to end against a real Chat.App" do
+    test "init without a chat app starts its own from session_opts" do
+      state =
+        Tui.init(
+          epix: [session_opts: [model_fun: reply_model("from own app"), api_key: "test"]],
+          dimensions: {80, 24}
+        )
+
+      assert is_pid(state.app)
+      assert %{messages: [], status: :idle} = state.chat
+
+      {state, []} = Tui.update(:submit, type(state, "hi"))
+
+      state =
+        await_until(state, fn state ->
+          state.chat.status == :idle and
+            Enum.any?(state.chat.messages, &(&1.text == "from own app"))
+        end)
+
+      assert rendered(state) =~ "from own app"
+    end
+
     test "submit dispatches, Solve pushes updates, view shows the reply" do
       state = start_state(reply_model("hello back"))
       assert state.chat.status == :idle

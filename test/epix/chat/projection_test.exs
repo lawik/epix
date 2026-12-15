@@ -171,4 +171,271 @@ defmodule Epix.Chat.ProjectionTest do
     # "✓ t: " prefix + 80 sliced chars in the log line
     assert ("✓ t: " <> String.duplicate("x", 80)) in state.log
   end
+
+  test "a full tool-using run folds into transcript, log and token count", %{state: state} do
+    call = %{name: "lua_eval", args: ~s({"code":"return 1"})}
+
+    state =
+      [
+        {:status, :thinking},
+        {:request, %{step: 0}},
+        {:text_delta, "Let me "},
+        {:text_delta, "check."},
+        {:response, %{finish_reason: :tool_calls, ms: 5, tokens: 100}},
+        {:assistant, %{text: "Let me check.", tool_calls: [call]}},
+        {:status, :running_tools},
+        {:tool_start, %{name: "lua_eval"}},
+        {:lua_call, %{tool: "lua_eval", code: "return 1"}},
+        {:lua_result, %{tool: "lua_eval", code: "return 1", result: "1", ok: true}},
+        {:tool_result, %{name: "lua_eval", body: "1"}},
+        {:status, :thinking},
+        {:request, %{step: 1}},
+        {:text_delta, "It is 1."},
+        {:response, %{finish_reason: :stop, ms: 7, tokens: 30}},
+        {:assistant, %{text: "It is 1.", tool_calls: []}}
+      ]
+      |> Enum.reduce(Projection.user_prompt(state, "what is 1?"), &Projection.apply_event(&2, &1))
+      |> Projection.finish({:ok, "It is 1."})
+
+    assert state.messages == [
+             %{role: :user, text: "what is 1?"},
+             %{role: :assistant, text: "Let me check."},
+             %{
+               role: :tool,
+               name: "lua_eval",
+               code: "return 1",
+               result: "1",
+               ok: true,
+               done: true
+             },
+             %{role: :assistant, text: "It is 1."}
+           ]
+
+    assert state.log == [
+             "» you: what is 1?",
+             "→ request · step 0",
+             "← tool_calls · 5ms · 100tok",
+             "↻ wants tools: lua_eval",
+             "⚙ lua_eval…",
+             "λ lua_eval: return 1",
+             "✓ lua_eval: 1",
+             "→ request · step 1",
+             "← stop · 7ms · 30tok",
+             "✎ reply",
+             "■ done"
+           ]
+
+    assert state.tokens == 130
+    assert state.status == :idle
+    assert state.stream == nil
+  end
+
+  describe "streaming edge cases" do
+    test "a turn with no final text keeps the streamed text and closes the stream", %{
+      state: state
+    } do
+      state =
+        state
+        |> Projection.apply_event({:text_delta, "partial"})
+        |> Projection.apply_event({:assistant, %{text: "", tool_calls: [%{name: "kv_get"}]}})
+
+      assert state.messages == [%{role: :assistant, text: "partial"}]
+      assert state.stream == nil
+
+      # A nil text behaves the same way.
+      state =
+        state
+        |> Projection.apply_event({:text_delta, "more"})
+        |> Projection.apply_event({:assistant, %{text: nil, tool_calls: []}})
+
+      assert state.messages == [
+               %{role: :assistant, text: "partial"},
+               %{role: :assistant, text: "more"}
+             ]
+
+      assert state.stream == nil
+    end
+
+    test "a turn with neither text nor tool calls adds nothing and logs nothing", %{
+      state: state
+    } do
+      for text <- ["", nil] do
+        assert Projection.apply_event(state, {:assistant, %{text: text, tool_calls: []}}) == state
+      end
+    end
+
+    test "a run that fails mid-stream keeps the partial text and resets the stream", %{
+      state: state
+    } do
+      state =
+        state
+        |> Projection.user_prompt("go")
+        |> Projection.apply_event({:text_delta, "half a"})
+        |> Projection.finish({:error, :cancelled})
+
+      assert state.messages == [
+               %{role: :user, text: "go"},
+               %{role: :assistant, text: "half a"},
+               %{role: :error, text: "error: :cancelled"}
+             ]
+
+      assert state.stream == nil
+      assert state.status == :idle
+
+      # The next run's deltas start a fresh message, not the old one.
+      state = Projection.apply_event(state, {:text_delta, "new"})
+      assert List.last(state.messages) == %{role: :assistant, text: "new"}
+      assert Enum.at(state.messages, 1).text == "half a"
+    end
+
+    test "the assistant event names every wanted tool", %{state: state} do
+      calls = [%{name: "lua_eval", args: "{}"}, %{name: "kv_get", args: "{}"}]
+      state = Projection.apply_event(state, {:assistant, %{text: "", tool_calls: calls}})
+      assert state.log == ["↻ wants tools: lua_eval, kv_get"]
+    end
+  end
+
+  describe "tool and lua events" do
+    test "a lua_call with no open entry opens one carrying the code", %{state: state} do
+      state = Projection.apply_event(state, {:lua_call, %{tool: "lua_eval", code: "return 1"}})
+
+      assert state.messages == [
+               %{
+                 role: :tool,
+                 name: "lua_eval",
+                 code: "return 1",
+                 result: nil,
+                 ok: nil,
+                 done: false
+               }
+             ]
+
+      assert state.log == ["λ lua_eval: return 1"]
+
+      # The tool_result then closes that same entry rather than adding another.
+      state = Projection.apply_event(state, {:tool_result, %{name: "lua_eval", body: "1"}})
+      assert [%{code: "return 1", result: "1", ok: true, done: true}] = state.messages
+    end
+
+    test "a lua_result with no open entry is dropped", %{state: state} do
+      closed =
+        state
+        |> Projection.apply_event({:tool_start, %{name: "lua_eval"}})
+        |> Projection.apply_event({:tool_result, %{name: "lua_eval", body: "4"}})
+
+      late = {:lua_result, %{tool: "lua_eval", code: "x", result: "late", ok: false}}
+      assert Projection.apply_event(closed, late) == closed
+      assert Projection.apply_event(state, late) == state
+    end
+
+    test "a tool_result with no open entry adds a closed entry", %{state: state} do
+      state =
+        state
+        |> Projection.apply_event({:tool_result, %{name: "kv_get", body: "value"}})
+        |> Projection.apply_event({:tool_result, %{name: "kv_put", body: "ERROR: read-only"}})
+
+      assert state.messages == [
+               %{role: :tool, name: "kv_get", code: nil, result: "value", ok: true, done: true},
+               %{
+                 role: :tool,
+                 name: "kv_put",
+                 code: nil,
+                 result: "ERROR: read-only",
+                 ok: false,
+                 done: true
+               }
+             ]
+
+      assert state.log == ["✓ kv_get: value", "✗ kv_put: ERROR: read-only"]
+    end
+
+    test "the lua verdict and result win over the tool body", %{state: state} do
+      # Lua returned a string that merely looks like an error: still a success.
+      ok =
+        state
+        |> Projection.apply_event({:tool_start, %{name: "lua_eval"}})
+        |> Projection.apply_event(
+          {:lua_result, %{tool: "lua_eval", code: "c", result: "ERROR: text", ok: true}}
+        )
+        |> Projection.apply_event({:tool_result, %{name: "lua_eval", body: "ERROR: text"}})
+
+      assert [%{ok: true, done: true}] = ok.messages
+      assert "✓ lua_eval: ERROR: text" in ok.log
+
+      # A failed run is a failure even when the body has no ERROR prefix, and
+      # the entry keeps the Lua result rather than the dispatched body.
+      failed =
+        state
+        |> Projection.apply_event({:tool_start, %{name: "lua_eval"}})
+        |> Projection.apply_event(
+          {:lua_result, %{tool: "lua_eval", code: "c", result: "lua traceback", ok: false}}
+        )
+        |> Projection.apply_event({:tool_result, %{name: "lua_eval", body: "dispatched body"}})
+
+      assert [%{ok: false, done: true, result: "lua traceback"}] = failed.messages
+      assert "✗ lua_eval: dispatched body" in failed.log
+    end
+
+    test "events attach to the most recent open entry with the same name", %{state: state} do
+      state =
+        state
+        |> Projection.apply_event({:tool_start, %{name: "lua_eval"}})
+        |> Projection.apply_event({:tool_result, %{name: "lua_eval", body: "first"}})
+        |> Projection.user_prompt("between")
+        |> Projection.apply_event({:tool_start, %{name: "lua_eval"}})
+        |> Projection.apply_event({:tool_start, %{name: "kv_get"}})
+        |> Projection.apply_event({:tool_start, %{name: "lua_eval"}})
+        |> Projection.apply_event({:lua_call, %{tool: "lua_eval", code: "latest"}})
+        |> Projection.apply_event({:tool_result, %{name: "lua_eval", body: "second"}})
+
+      assert [
+               %{name: "lua_eval", result: "first", done: true},
+               %{role: :user, text: "between"},
+               %{name: "lua_eval", code: nil, result: nil, done: false},
+               %{name: "kv_get", done: false},
+               %{name: "lua_eval", code: "latest", result: "second", done: true}
+             ] = state.messages
+
+      # The next result for that name closes the older open entry; kv_get is untouched.
+      state = Projection.apply_event(state, {:tool_result, %{name: "lua_eval", body: "third"}})
+      assert %{result: "third", done: true} = Enum.at(state.messages, 2)
+      assert %{name: "kv_get", done: false} = Enum.at(state.messages, 3)
+    end
+  end
+
+  test "an error event is logged without touching the transcript", %{state: state} do
+    state =
+      state
+      |> Projection.user_prompt("hi")
+      |> Projection.apply_event({:error, {:http, 529, "overloaded"}})
+
+    assert state.messages == [%{role: :user, text: "hi"}]
+    assert List.last(state.log) == ~s(✗ {:http, 529, "overloaded"})
+    # The run is still in flight until finish/2 arrives.
+    assert state.status == :thinking
+  end
+
+  test "prompt log lines show only the first line, cut at 80 characters", %{state: state} do
+    long = String.duplicate("y", 100)
+
+    state =
+      state
+      |> Projection.user_prompt("first line\nsecond line")
+      |> Projection.steer_prompt(long <> "\nmore")
+
+    # The transcript keeps the full text; only the log is abbreviated.
+    assert [%{text: "first line\nsecond line"}, %{text: _}] = state.messages
+    assert state.log == ["» you: first line", "↷ steer: " <> String.duplicate("y", 80)]
+  end
+
+  test "the log keeps only the most recent 200 lines", %{state: state} do
+    state =
+      Enum.reduce(1..250, state, fn step, state ->
+        Projection.apply_event(state, {:request, %{step: step}})
+      end)
+
+    assert length(state.log) == 200
+    assert hd(state.log) == "→ request · step 51"
+    assert List.last(state.log) == "→ request · step 250"
+  end
 end
