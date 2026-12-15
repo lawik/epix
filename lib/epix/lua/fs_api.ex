@@ -340,11 +340,22 @@ defmodule Epix.Lua.FsApi do
   # directory with its suffix preserved), reading content through the overlay so a
   # move sees writes made earlier in the same run.
   defp relocate(root, ns, overlay, paths, src, dst) do
-    Enum.reduce(paths, overlay, fn path, acc ->
-      {:ok, content} = merged_read(root, ns, acc, path)
-      dest = dst <> String.replace_prefix(path, src, "")
-      acc |> Map.put(dest, {:put, content}) |> Map.put(path, :tombstone)
-    end)
+    moves =
+      for path <- paths do
+        {:ok, content} = merged_read(root, ns, overlay, path)
+        {path, dst <> String.replace_prefix(path, src, ""), content}
+      end
+
+    # Read everything, then tombstone every source before writing any destination,
+    # so a destination that is also a source (a move onto itself, or into its own
+    # subdirectory) keeps the moved content instead of being deleted.
+    moves
+    |> Enum.reduce(overlay, fn {path, _dest, _content}, acc -> Map.put(acc, path, :tombstone) end)
+    |> then(
+      &Enum.reduce(moves, &1, fn {_path, dest, content}, acc ->
+        Map.put(acc, dest, {:put, content})
+      end)
+    )
   end
 
   defp entries(files, dir, recursive) do
