@@ -120,8 +120,10 @@ defmodule Epix.Lua.KvApi do
     {[encoded], lua}
   end
 
+  # Keys are stored as strings; a number key is its string form.
   defp to_key(key) when is_binary(key), do: key
-  defp to_key(key), do: to_string(key)
+  defp to_key(key) when is_number(key), do: to_string(key)
+  defp to_key(_key), do: raise(Lua.RuntimeException, "kv keys must be strings or numbers")
 
   # Decoded Lua -> a clean, storable Elixir term. A Lua table decodes to a list of
   # {key, value} pairs; turn an integer-sequence into a list, anything else into a
@@ -136,14 +138,17 @@ defmodule Epix.Lua.KvApi do
   defp normalize(pairs) when is_list(pairs) do
     cond do
       not Enum.all?(pairs, &match?({_, _}, &1)) -> pairs
-      sequence?(pairs) -> Enum.map(pairs, fn {_index, value} -> normalize(value) end)
+      sequence?(pairs) -> pairs |> Enum.sort() |> Enum.map(fn {_i, value} -> normalize(value) end)
       true -> Map.new(pairs, fn {key, value} -> {key, normalize(value)} end)
     end
   end
 
   defp normalize(scalar), do: scalar
 
-  defp sequence?(pairs), do: Enum.map(pairs, &elem(&1, 0)) == Enum.to_list(1..length(pairs))
+  # The pairs come in no particular order (lua 1.0 decodes a table through a map),
+  # so compare the sorted keys.
+  defp sequence?(pairs),
+    do: pairs |> Enum.map(&elem(&1, 0)) |> Enum.sort() == Enum.to_list(1..length(pairs))
 
   defp storable?(value)
        when is_number(value) or is_binary(value) or is_boolean(value) or is_nil(value),

@@ -208,6 +208,12 @@ defmodule Epix.Lua.SandboxTest do
       assert {:error, _} = Sandbox.run_tool(s, "boom", %{})
     end
 
+    test "nil params and nil arguments mean none", %{sandbox: s} do
+      assert :ok = Sandbox.define_tool(s, "answer", "no params", nil, "return 42")
+      assert %{params: []} = Sandbox.get_tool(s, "answer")
+      assert {:ok, "42"} = Sandbox.run_tool(s, "answer", nil)
+    end
+
     test "rejects a non-identifier parameter name", %{sandbox: s} do
       assert {:error, message} = Sandbox.define_tool(s, "t", "d", ["bad-name"], "return 1")
       assert message =~ "invalid parameter name"

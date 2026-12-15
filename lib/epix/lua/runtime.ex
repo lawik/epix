@@ -22,6 +22,8 @@ defmodule Epix.Lua.Runtime do
 
   @type result :: {:ok, String.t()} | {:error, String.t()}
 
+  @host_failure "Lua evaluation failed: a host function raised an unexpected error"
+
   # The budget allows for real work (filling and sorting a 100k-element table
   # takes well under 1M instructions) while ending a `while true do end` in a
   # couple of seconds instead of never.
@@ -144,9 +146,22 @@ defmodule Epix.Lua.Runtime do
     # Lua compile/runtime errors are useful to the model, so surface them. Any
     # other exception (e.g. a host FunctionClauseError) would leak Elixir module
     # paths/internals, so report it generically.
-    e in [Lua.CompilerException, Lua.RuntimeException] -> {:error, Exception.message(e)}
-    _other -> {:error, "Lua evaluation failed"}
+    e in Lua.CompilerException -> {:error, Exception.message(e)}
+    e in Lua.RuntimeException -> {:error, runtime_message(e)}
+    _other -> {:error, @host_failure}
   end
+
+  # lua 1.0 re-raises an exception from inside a host function as the `original`
+  # of a Lua.RuntimeException. Lua's own errors carry a Lua VM error there, and an
+  # API raising for the model carries plain text; any other exception is a host
+  # bug whose message would name Elixir internals.
+  defp runtime_message(%Lua.RuntimeException{original: original} = e) do
+    if is_exception(original) and not lua_error?(original),
+      do: @host_failure,
+      else: Exception.message(e)
+  end
+
+  defp lua_error?(%module{}), do: String.starts_with?(Atom.to_string(module), "Elixir.Lua.")
 
   defp commit_fs(%{fs: %{root: root}}, lua) when is_binary(root),
     do: FsApi.commit(root, FsApi.pending(lua))
@@ -160,20 +175,21 @@ defmodule Epix.Lua.Runtime do
   defp format([value]), do: format_value(value)
   defp format(values), do: "[" <> Enum.map_join(values, ", ", &format_value/1) <> "]"
 
+  # Never inspect/1 the value: function refs, closures, and raw binaries leak
+  # Erlang/Elixir internals to the model. Return a neutral placeholder that points
+  # at the escape hatch for the common case (binary data).
+  @placeholder "<value is not text; if it is binary, view it with bytes.hex/base64/hexdump>"
+
   defp format_value(value) do
     case Jason.encode(jsonable(value)) do
-      {:ok, json} ->
-        json
-
-      # Never inspect/1 the value: Luerl function refs, closures, and raw binaries
-      # leak Erlang/Elixir internals to the model. Return a neutral placeholder that
-      # points at the escape hatch for the common case (binary data).
-      {:error, _} ->
-        "<value is not text; if it is binary, view it with bytes.hex/base64/hexdump>"
+      {:ok, json} -> json
+      {:error, _} -> @placeholder
     end
+  catch
+    :unencodable -> @placeholder
   end
 
-  # Luerl decodes a returned Lua table to a list of {key, value} pairs, which Jason
+  # A returned Lua table decodes to a list of {key, value} pairs, which Jason
   # cannot encode. Turn an integer-sequence into a list and any other table into a
   # map so a `return {…}` reaches the model as clean JSON rather than a placeholder.
   defp jsonable([]), do: %{}
@@ -181,16 +197,21 @@ defmodule Epix.Lua.Runtime do
   defp jsonable(pairs) when is_list(pairs) do
     cond do
       not Enum.all?(pairs, &match?({_, _}, &1)) -> Enum.map(pairs, &jsonable/1)
-      sequence?(pairs) -> Enum.map(pairs, fn {_index, value} -> jsonable(value) end)
+      sequence?(pairs) -> pairs |> Enum.sort() |> Enum.map(fn {_i, value} -> jsonable(value) end)
       true -> Map.new(pairs, fn {key, value} -> {jsonable_key(key), jsonable(value)} end)
     end
   end
 
   defp jsonable(scalar), do: scalar
 
-  defp sequence?(pairs), do: Enum.map(pairs, &elem(&1, 0)) == Enum.to_list(1..length(pairs))
+  # The pairs come in no particular order (lua 1.0 decodes a table through a map),
+  # so compare the sorted keys.
+  defp sequence?(pairs),
+    do: pairs |> Enum.map(&elem(&1, 0)) |> Enum.sort() == Enum.to_list(1..length(pairs))
 
-  # JSON object keys must be strings; Lua's numeric keys become their string form.
+  # JSON object keys must be strings; Lua's numeric and boolean keys become their
+  # string form. A table or function key has no text form.
   defp jsonable_key(key) when is_binary(key), do: key
-  defp jsonable_key(key), do: to_string(key)
+  defp jsonable_key(key) when is_number(key) or is_boolean(key), do: to_string(key)
+  defp jsonable_key(_key), do: throw(:unencodable)
 end
