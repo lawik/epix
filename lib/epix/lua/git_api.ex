@@ -374,7 +374,6 @@ defmodule Epix.Lua.GitApi do
 
   defp reason_text({:git, _status, message}), do: message
   defp reason_text(:git_unavailable), do: "git is unavailable"
-  defp reason_text(other), do: inspect(other)
 
   defp encode(lua, term) do
     {encoded, lua} = Lua.encode!(lua, term)

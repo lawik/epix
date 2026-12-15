@@ -4,25 +4,23 @@ defmodule Epix.KagiTest do
   alias Epix.Kagi
   alias Epix.Kagi.Error
 
-  # Builds call options that short-circuit the network: a Req `:adapter` records
-  # the outgoing request to the test process and returns `response`. `retry:
-  # false` keeps the adapter to a single, deterministic call.
-  defp stub(response) do
+  # Builds call options that short-circuit the network: a Req `:plug` records the
+  # outgoing request to the test process and answers `status` with a JSON `body`.
+  # `retry: false` keeps the stub to a single, deterministic call.
+  defp stub(status, body) do
     test = self()
 
-    adapter = fn request ->
-      send(test, {:request, request})
-      {request, response}
+    plug = fn conn ->
+      send(test, {:request, conn, IO.iodata_to_binary(Req.Test.raw_body(conn))})
+      conn |> Plug.Conn.put_status(status) |> Req.Test.json(body)
     end
 
-    [api_key: "test-key", req_options: [adapter: adapter, retry: false]]
+    [api_key: "test-key", req_options: [plug: plug, retry: false]]
   end
 
-  defp response(status, body), do: Req.Response.new(status: status, body: body)
-
   defp sent_body do
-    assert_received {:request, request}
-    {request, Jason.decode!(IO.iodata_to_binary(request.body))}
+    assert_received {:request, conn, raw}
+    {conn, Jason.decode!(raw)}
   end
 
   describe "search/2" do
@@ -41,7 +39,7 @@ defmodule Epix.KagiTest do
         }
       }
 
-      assert {:ok, [result]} = Kagi.search("elixir", stub(response(200, body)) ++ [limit: 5])
+      assert {:ok, [result]} = Kagi.search("elixir", stub(200, body) ++ [limit: 5])
 
       assert result == %{
                url: "https://elixir-lang.org",
@@ -50,37 +48,37 @@ defmodule Epix.KagiTest do
                published: "2024-11-29T03:54:26Z"
              }
 
-      {request, decoded} = sent_body()
-      assert request.method == :post
-      assert to_string(request.url) =~ "/search"
-      assert Req.Request.get_header(request, "authorization") == ["Bearer test-key"]
+      {conn, decoded} = sent_body()
+      assert conn.method == "POST"
+      assert conn.request_path =~ "/search"
+      assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer test-key"]
       assert decoded == %{"query" => "elixir", "limit" => 5}
     end
 
     test "defaults the limit to 10" do
-      assert {:ok, []} = Kagi.search("anything", stub(response(200, %{"data" => %{}})))
-      {_request, decoded} = sent_body()
+      assert {:ok, []} = Kagi.search("anything", stub(200, %{"data" => %{}}))
+      {_conn, decoded} = sent_body()
       assert decoded["limit"] == 10
     end
 
     test "returns an empty list when there are no results" do
-      assert {:ok, []} = Kagi.search("nothing here", stub(response(200, %{"data" => %{}})))
+      assert {:ok, []} = Kagi.search("nothing here", stub(200, %{"data" => %{}}))
     end
 
     test "maps a non-success status to an Error with Kagi's details" do
       body = %{"error" => [%{"code" => "auth.invalid", "message" => "Invalid API key"}]}
 
       assert {:error, %Error{status: 401, details: [detail]}} =
-               Kagi.search("x", stub(response(401, body)))
+               Kagi.search("x", stub(401, body))
 
       assert detail["message"] == "Invalid API key"
     end
 
     test "passes a transport error through untouched" do
-      adapter = fn request -> {request, %RuntimeError{message: "boom"}} end
+      plug = &Req.Test.transport_error(&1, :econnrefused)
 
-      assert {:error, %RuntimeError{message: "boom"}} =
-               Kagi.search("x", api_key: "k", req_options: [adapter: adapter, retry: false])
+      assert {:error, %Req.TransportError{reason: :econnrefused}} =
+               Kagi.search("x", api_key: "k", req_options: [plug: plug, retry: false])
     end
   end
 
@@ -88,11 +86,11 @@ defmodule Epix.KagiTest do
     test "returns clean markdown for the page" do
       body = %{"data" => [%{"url" => "https://ex.com", "markdown" => "# Title\n\nBody"}]}
 
-      assert {:ok, "# Title\n\nBody"} = Kagi.fetch("https://ex.com", stub(response(200, body)))
+      assert {:ok, "# Title\n\nBody"} = Kagi.fetch("https://ex.com", stub(200, body))
 
-      {request, decoded} = sent_body()
-      assert request.method == :post
-      assert to_string(request.url) =~ "/extract"
+      {conn, decoded} = sent_body()
+      assert conn.method == "POST"
+      assert conn.request_path =~ "/extract"
       assert decoded == %{"pages" => [%{"url" => "https://ex.com"}]}
     end
 
@@ -100,7 +98,7 @@ defmodule Epix.KagiTest do
       body = %{"data" => [%{"url" => "https://ex.com", "markdown" => nil, "error" => "blocked"}]}
 
       assert {:error, %Error{status: nil, details: [detail]}} =
-               Kagi.fetch("https://ex.com", stub(response(200, body)))
+               Kagi.fetch("https://ex.com", stub(200, body))
 
       assert detail["error"] == "blocked"
     end
@@ -112,7 +110,7 @@ defmodule Epix.KagiTest do
       }
 
       assert {:error, %Error{details: [%{"code" => "extract.timeout"}]}} =
-               Kagi.fetch("https://ex.com", stub(response(200, body)))
+               Kagi.fetch("https://ex.com", stub(200, body))
     end
   end
 

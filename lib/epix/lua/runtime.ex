@@ -128,7 +128,10 @@ defmodule Epix.Lua.Runtime do
 
   defp commit_fs(_ctx, _lua), do: :ok
 
+  # A bare `return` and `return nil` both come back as `[nil]`; show the model
+  # the Lua spelling rather than JSON's `null`.
   defp format([]), do: "nil"
+  defp format([nil]), do: "nil"
   defp format([value]), do: format_value(value)
   defp format(values), do: "[" <> Enum.map_join(values, ", ", &format_value/1) <> "]"
 

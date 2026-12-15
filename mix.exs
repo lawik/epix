@@ -79,19 +79,21 @@ defmodule Epix.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:lua, "~> 0.4"},
+      {:lua, "~> 1.0"},
       {:cubdb, "~> 2.0"},
-      {:solve, "~> 0.2"},
+      {:solve, "~> 0.3"},
       {:term_ui, github: "lawik/term_ui", branch: "full-repaint"},
       {:nstandard, "~> 0.5", runtime: false},
-      {:req_llm, "~> 1.0"},
-      {:req, "~> 0.6"},
+      {:req_llm, "~> 1.29"},
+      {:req, "~> 0.7"},
       # Bench-only for now: ONNX prompt-injection classifier (Ortex) + its
       # tokenizer, exercised by bench/onnx_eval.exs. Promote to a runtime dep
       # only if it earns a place as a detector stage.
       {:ortex, "~> 0.1", only: [:dev, :test]},
       {:tokenizers, "~> 0.5", only: [:dev, :test]},
-      {:igniter, "~> 0.6", only: [:dev, :test]},
+      {:igniter, "~> 0.9", only: [:dev, :test]},
+      # Req.Test's plug stubs, for exercising HTTP clients without the network.
+      {:plug, "~> 1.20", only: :test},
       {:ex_doc, "~> 0.40", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},

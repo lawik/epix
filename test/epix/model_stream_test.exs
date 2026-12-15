@@ -4,6 +4,7 @@ defmodule Epix.ModelStreamTest do
   alias Epix.{Abort, ModelStream}
   alias Epix.Loop.Turn
   alias ReqLLM.{Message, Response, StreamResponse}
+  alias ReqLLM.StreamResponse.MetadataHandle
 
   defp rctx(abort \\ Abort.new()) do
     parent = self()
@@ -11,6 +12,25 @@ defmodule Epix.ModelStreamTest do
   end
 
   defp chunk(text), do: %ReqLLM.StreamChunk{type: :content, text: text}
+  defp thinking(text), do: %ReqLLM.StreamChunk{type: :thinking, text: text}
+
+  # StreamResponse.to_response/1 awaits and then stops a live metadata handle.
+  defp metadata_handle(metadata \\ %{finish_reason: :stop}) do
+    {:ok, handle} = MetadataHandle.start_link(fn -> metadata end)
+    handle
+  end
+
+  # A stream response shaped like the one req_llm hands back, over canned chunks.
+  # The catalog model is resolved offline by llm_db; no provider is contacted.
+  defp stream_response(stream, opts) do
+    %StreamResponse{
+      stream: stream,
+      cancel: Keyword.get(opts, :cancel, fn -> :ok end),
+      metadata_handle: metadata_handle(Keyword.get(opts, :metadata, %{finish_reason: :stop})),
+      model: ReqLLM.model!("openai:gpt-4o"),
+      context: ReqLLM.Context.new([])
+    }
+  end
 
   # ReqLLM.Response enforces model/context/id; normalize/1 never reads them.
   defp response(message, finish_reason, usage \\ nil) do
@@ -63,6 +83,12 @@ defmodule Epix.ModelStreamTest do
     end
   end
 
+  describe "consume/2" do
+    test "passes an error request result straight through" do
+      assert {:error, :nope} = ModelStream.consume({:error, :nope}, rctx())
+    end
+  end
+
   describe "run/2 (isolated worker)" do
     test "threads an error request through" do
       assert {:error, :boom} = ModelStream.run(fn -> {:error, :boom} end, rctx())
@@ -78,7 +104,7 @@ defmodule Epix.ModelStreamTest do
       stream_response = %StreamResponse{
         stream: [chunk("a"), chunk("b")],
         cancel: fn -> send(parent, :cancel_called) end,
-        metadata_handle: nil,
+        metadata_handle: metadata_handle(),
         model: nil,
         context: nil
       }
@@ -88,6 +114,71 @@ defmodule Epix.ModelStreamTest do
 
       assert {:error, :cancelled} = ModelStream.run(fn -> {:ok, stream_response} end, rctx(abort))
       assert_received :cancel_called
+    end
+
+    test "consumes a full stream into a turn, emitting text and reasoning deltas" do
+      metadata = %{finish_reason: :stop, usage: %{input_tokens: 3, output_tokens: 2}}
+      sr = stream_response([chunk("he"), thinking("hmm"), chunk("llo")], metadata: metadata)
+
+      assert {:ok, %Turn{text: "hello", finish_reason: :stop, tool_calls: [], usage: usage}} =
+               ModelStream.run(fn -> {:ok, sr} end, rctx())
+
+      assert %{input_tokens: 3, output_tokens: 2} = usage
+      assert_received {:emit, {:text_delta, "he"}}
+      assert_received {:emit, {:reasoning_delta, "hmm"}}
+      assert_received {:emit, {:text_delta, "llo"}}
+    end
+
+    test "an error in the stream metadata surfaces as {:error, reason}" do
+      sr = stream_response([chunk("partial")], metadata: %{error: :upstream_failed})
+
+      assert {:error, :upstream_failed} = ModelStream.run(fn -> {:ok, sr} end, rctx())
+    end
+
+    test "cancelling mid-stream stops consuming and reports :cancelled" do
+      parent = self()
+      abort = Abort.new()
+
+      # The first chunk is emitted, then the abort lands before the second.
+      stream =
+        Stream.map([chunk("a"), chunk("b"), chunk("c")], fn c ->
+          if c.text == "b", do: Abort.cancel(abort)
+          c
+        end)
+
+      sr = stream_response(stream, cancel: fn -> send(parent, :cancel_called) end)
+
+      assert {:error, :cancelled} = ModelStream.run(fn -> {:ok, sr} end, rctx(abort))
+      assert_received {:emit, {:text_delta, "a"}}
+      refute_received {:emit, {:text_delta, "b"}}
+      assert_received :cancel_called
+    end
+
+    test "a cancel that exits (stream server already gone) still reports :cancelled" do
+      abort = Abort.new()
+      Abort.cancel(abort)
+      sr = stream_response([chunk("a")], cancel: fn -> exit(:noproc) end)
+
+      assert {:error, :cancelled} = ModelStream.run(fn -> {:ok, sr} end, rctx(abort))
+    end
+
+    test "an abort while the request is still pending returns :cancelled promptly" do
+      abort = Abort.new()
+      parent = self()
+
+      request = fn ->
+        send(parent, {:request_started, self()})
+        Process.sleep(:infinity)
+      end
+
+      task = Task.async(fn -> ModelStream.run(request, rctx(abort)) end)
+      assert_receive {:request_started, worker}
+      ref = Process.monitor(worker)
+      Abort.cancel(abort)
+
+      assert {:error, :cancelled} = Task.await(task)
+      # The worker is killed rather than left to finish an abandoned request.
+      assert_receive {:DOWN, ^ref, :process, ^worker, :killed}
     end
 
     test "leaves no {:model_done} message in the caller mailbox" do

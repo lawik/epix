@@ -280,12 +280,10 @@ defmodule Epix.InjectionDetector do
     end
   end
 
-  # The arguments arrive either as a ToolCall struct (a JSON string under
-  # `function.arguments`) or as an already-normalized map, depending on the path.
+  # A `ReqLLM.ToolCall` carries its arguments under `function.arguments`, as a
+  # JSON string or an already-decoded map depending on the provider path.
   defp tool_args(%{function: %{arguments: args}}) when is_binary(args), do: decode(args)
   defp tool_args(%{function: %{arguments: %{} = args}}), do: args
-  defp tool_args(%{arguments: %{} = args}), do: args
-  defp tool_args(%{arguments: args}) when is_binary(args), do: decode(args)
   defp tool_args(_), do: %{}
 
   defp decode(json) do
