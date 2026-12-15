@@ -14,17 +14,37 @@ defmodule Epix.Lua.Sandbox do
 
   @type tool :: %{description: String.t(), params: [String.t()], code: String.t()}
 
+  # How long a caller waits for one Lua run. CPU is bounded by the VM's
+  # instruction budget (`Epix.Lua.Runtime.limits/0`); this covers the host calls a
+  # run makes, such as web requests with their own 30 s receive timeout.
+  @run_timeout 120_000
+
   # --- client API ---
 
+  @doc """
+  Starts a sandbox.
+
+  Options (all optional; `Epix.Session` fills them from its own): `:name`,
+  `:store` and `:namespaces` (the `kv` API), `:web` (`Epix.Kagi` options for the
+  `web` API), `:git` (repo grants, see `Epix.Lua.GitApi`), `:fs` (the root of the
+  `fs` API, see `Epix.Lua.FsApi`), `:apis` (host `Epix.Lua.Api` extensions), and
+  `:limits` (overrides for `Epix.Lua.Runtime.limits/0`).
+  """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
     {name, opts} = Keyword.pop(opts, :name)
     GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
   end
 
-  @doc "Evaluates a one-shot Lua snippet."
-  @spec eval(GenServer.server(), String.t()) :: Runtime.result()
-  def eval(server, code), do: GenServer.call(server, {:eval, code})
+  @doc """
+  Evaluates a one-shot Lua snippet.
+
+  Waits up to `timeout` ms (default #{@run_timeout}) and returns an error rather
+  than exiting the caller when the run takes longer.
+  """
+  @spec eval(GenServer.server(), String.t(), timeout()) :: Runtime.result()
+  def eval(server, code, timeout \\ @run_timeout),
+    do: run_call(server, {:eval, code}, timeout)
 
   @doc "Defines (or replaces) a reusable Lua tool. Validates that it compiles."
   @spec define_tool(GenServer.server(), String.t(), String.t(), [String.t()], String.t()) ::
@@ -33,9 +53,10 @@ defmodule Epix.Lua.Sandbox do
     GenServer.call(server, {:define_tool, name, description, params, code})
   end
 
-  @doc "Runs a previously defined tool with an argument map (string keys)."
-  @spec run_tool(GenServer.server(), String.t(), map()) :: Runtime.result()
-  def run_tool(server, name, args), do: GenServer.call(server, {:run_tool, name, args})
+  @doc "Runs a previously defined tool with an argument map (string keys). Times out like `eval/3`."
+  @spec run_tool(GenServer.server(), String.t(), map(), timeout()) :: Runtime.result()
+  def run_tool(server, name, args, timeout \\ @run_timeout),
+    do: run_call(server, {:run_tool, name, args}, timeout)
 
   @doc "Returns a defined tool's full record (`%{description, params, code}`) or nil."
   @spec get_tool(GenServer.server(), String.t()) :: tool() | nil
@@ -54,6 +75,13 @@ defmodule Epix.Lua.Sandbox do
   @spec namespaces(GenServer.server()) :: [String.t()]
   def namespaces(server), do: GenServer.call(server, :namespaces)
 
+  defp run_call(server, request, timeout) do
+    GenServer.call(server, request, timeout)
+  catch
+    :exit, {:timeout, _} ->
+      {:error, "Lua run timed out after #{timeout} ms"}
+  end
+
   # --- server ---
 
   @impl true
@@ -70,7 +98,8 @@ defmodule Epix.Lua.Sandbox do
        web: web,
        git: git,
        fs: fs,
-       apis: Api.normalize(opts[:apis])
+       apis: Api.normalize(opts[:apis]),
+       limits: opts[:limits] || []
      }}
   end
 
@@ -125,11 +154,10 @@ defmodule Epix.Lua.Sandbox do
   # `kv` is installed only when a store is configured, `web` only when web is
   # enabled, `git` only when repos are granted, and `fs` only when a root is set;
   # the granted namespaces are snapshotted into each eval. With none of them, the
-  # run gets just `time`. Host-supplied `Epix.Lua.Api` extensions ride along.
-  defp lua_ctx(%{store: nil, web: nil, git: nil, fs: nil, apis: []}), do: nil
-
-  defp lua_ctx(%{store: store, namespaces: namespaces, web: web, git: git, fs: fs, apis: apis}),
-    do: %{store: store, namespaces: namespaces, web: web, git: git, fs: fs, apis: apis}
+  # run gets just `time` and `bytes`. Host-supplied `Epix.Lua.Api` extensions and
+  # any resource-limit overrides ride along.
+  defp lua_ctx(state),
+    do: Map.take(state, [:store, :namespaces, :web, :git, :fs, :apis, :limits])
 
   defp normalize_params(nil), do: []
   defp normalize_params(params) when is_list(params), do: Enum.map(params, &to_string/1)

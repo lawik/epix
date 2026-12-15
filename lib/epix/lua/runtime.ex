@@ -7,11 +7,29 @@ defmodule Epix.Lua.Runtime do
   lives in `Epix.Lua.Sandbox`; this module only knows how to compile and run.
 
   Results and errors are returned as strings ready to hand back to the model.
+
+  ## Resource limits
+
+  Every VM is built with `limits/0`, overridden per key by a `:limits` keyword
+  in the run context (`Epix.Lua.Sandbox`'s `:limits` option), so model-written
+  Lua cannot wedge the sandbox: a runaway loop exhausts its instruction budget, unbounded recursion
+  hits the call-depth cap, and a string bomb is refused before it is allocated.
+  Each surfaces as an ordinary Lua runtime error the model can read and react to
+  (and, being catchable, is recoverable with `pcall` inside the script).
   """
 
   alias Epix.Lua.{Api, BytesApi, FsApi, GitApi, KvApi, TimeApi, WebApi}
 
   @type result :: {:ok, String.t()} | {:error, String.t()}
+
+  # The budget allows for real work (filling and sorting a 100k-element table
+  # takes well under 1M instructions) while ending a `while true do end` in a
+  # couple of seconds instead of never.
+  @limits [
+    max_instructions: 20_000_000,
+    max_call_depth: 10_000,
+    max_string_bytes: 64 * 1024 * 1024
+  ]
   # nil = nothing beyond `time`; otherwise the optionally-present `kv` (store +
   # granted namespaces), `web` (Kagi options), `git` (granted repos), and `fs`
   # (per-namespace file areas) capabilities for this run, plus any host-supplied
@@ -20,12 +38,17 @@ defmodule Epix.Lua.Runtime do
           nil
           | %{
               optional(:apis) => [Api.spec()],
+              optional(:limits) => keyword(),
               store: Epix.Store.t() | nil,
               namespaces: [String.t()],
               web: keyword() | nil,
               git: %{String.t() => GitApi.repo()} | nil,
               fs: %{root: String.t()} | nil
             }
+
+  @doc "The default resource limits every Lua VM is built with (see the module docs)."
+  @spec limits() :: keyword()
+  def limits(), do: @limits
 
   @doc "Evaluates a one-shot Lua snippet. Use `return X` to produce a result."
   @spec eval(String.t(), ctx()) :: result()
@@ -63,10 +86,12 @@ defmodule Epix.Lua.Runtime do
     run(ctx, fn -> Lua.eval!(lua, script) end)
   end
 
-  defp build(nil), do: Lua.new() |> TimeApi.install() |> BytesApi.install()
+  defp build(nil), do: Lua.new(@limits) |> TimeApi.install() |> BytesApi.install()
 
   defp build(ctx) when is_map(ctx) do
-    Lua.new()
+    @limits
+    |> Keyword.merge(Map.get(ctx, :limits) || [])
+    |> Lua.new()
     |> TimeApi.install()
     |> BytesApi.install()
     |> maybe_install_kv(ctx)

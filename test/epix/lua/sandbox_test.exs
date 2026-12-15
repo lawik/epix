@@ -42,6 +42,32 @@ defmodule Epix.Lua.SandboxTest do
       assert {:error, _} = Sandbox.eval(s, "return os.getenv('HOME')")
     end
 
+    # Lua 1.0 replaced the Luerl engine, so pin down every host escape hatch rather
+    # than trusting the library default to stay what it was.
+    for code <- [
+          "os.execute('true')",
+          "os.exit()",
+          "os.remove('x')",
+          "os.rename('x', 'y')",
+          "os.tmpname()",
+          "io.open('/etc/passwd')",
+          "io.popen('true')",
+          "io.lines('/etc/passwd')",
+          "io.read()",
+          "io.write('x')",
+          "require('os')",
+          "load('return 1')",
+          "loadstring('return 1')",
+          "loadfile('/etc/passwd')",
+          "dofile('/etc/passwd')",
+          "package.loaded"
+        ] do
+      test "sandboxes #{code}", %{sandbox: s} do
+        assert {:error, message} = Sandbox.eval(s, "return " <> unquote(code))
+        assert message =~ ~r/sandboxed|attempt to index/
+      end
+    end
+
     test "returns compile errors mentioning the failure", %{sandbox: s} do
       assert {:error, message} = Sandbox.eval(s, "return (")
       assert message =~ ~r/compile/i
@@ -57,6 +83,95 @@ defmodule Epix.Lua.SandboxTest do
       # A function ref cannot be JSON-encoded; the placeholder must not leak Erlang
       # internals (it points at the bytes helpers for the common binary case).
       assert {:ok, "<value is not text;" <> _} = Sandbox.eval(s, "return print")
+    end
+  end
+
+  describe "resource limits" do
+    # A small budget keeps these fast; one test below runs the real default.
+    defp small_budget do
+      {:ok, pid} = Sandbox.start_link(limits: [max_instructions: 100_000])
+      pid
+    end
+
+    test "the default budget ends a runaway loop and leaves the sandbox usable", %{sandbox: s} do
+      assert {:error, message} = Sandbox.eval(s, "while true do end")
+      assert message =~ "instruction budget exceeded"
+      assert {:ok, "2"} = Sandbox.eval(s, "return 1 + 1")
+    end
+
+    test "a runaway defined tool is bounded the same way" do
+      s = small_budget()
+      :ok = Sandbox.define_tool(s, "spin", "never returns", [], "while true do end")
+      assert {:error, message} = Sandbox.run_tool(s, "spin", %{})
+      assert message =~ "instruction budget exceeded"
+    end
+
+    test "limits are configurable per sandbox" do
+      s = small_budget()
+      loop = "local n = 0 for i = 1, 1000000 do n = n + i end return n"
+      assert {:error, message} = Sandbox.eval(s, loop)
+      assert message =~ "instruction budget exceeded"
+
+      {:ok, roomy} = Sandbox.start_link(limits: [max_instructions: :infinity])
+      assert {:ok, "500000500000"} = Sandbox.eval(roomy, loop)
+    end
+
+    test "unbounded recursion is a stack overflow, not a heap blowup", %{sandbox: s} do
+      code = "local function f(n) return 1 + f(n + 1) end return f(1)"
+      assert {:error, message} = Sandbox.eval(s, code)
+      assert message =~ "stack overflow"
+    end
+
+    test "deep but bounded recursion still works", %{sandbox: s} do
+      code =
+        "local function f(n) if n == 0 then return 0 end return 1 + f(n - 1) end return f(5000)"
+
+      assert {:ok, "5000"} = Sandbox.eval(s, code)
+    end
+
+    test "a string bomb is refused before it is built", %{sandbox: s} do
+      assert {:error, message} = Sandbox.eval(s, "return #string.rep('x', 128 * 1024 * 1024)")
+      assert message =~ "string too large"
+    end
+
+    test "limit errors are catchable with pcall" do
+      s = small_budget()
+      code = "local ok, err = pcall(function() while true do end end) return ok, err"
+      assert {:ok, json} = Sandbox.eval(s, code)
+      assert [false, err] = Jason.decode!(json)
+      assert err =~ "instruction budget exceeded"
+    end
+  end
+
+  describe "call timeouts" do
+    defmodule SlowApi do
+      @behaviour Epix.Lua.Api
+
+      @impl true
+      def install(lua, ms) do
+        Lua.set!(lua, ["slow", "wait"], fn _args, lua ->
+          Process.sleep(ms)
+          {[true], lua}
+        end)
+      end
+
+      @impl true
+      def docs(_ms), do: ""
+    end
+
+    test "a run that outlives the timeout returns an error instead of exiting" do
+      {:ok, s} = Sandbox.start_link(apis: [{SlowApi, 300}])
+
+      assert {:error, "Lua run timed out after 50 ms"} =
+               Sandbox.eval(s, "return slow.wait()", 50)
+
+      :ok = Sandbox.define_tool(s, "w", "waits", [], "return slow.wait()")
+
+      assert {:error, "Lua run timed out after 50 ms"} =
+               Sandbox.run_tool(s, "w", %{}, 50)
+
+      # The sandbox finishes the slow runs and keeps serving.
+      assert {:ok, "true"} = Sandbox.eval(s, "return slow.wait()", 5_000)
     end
   end
 

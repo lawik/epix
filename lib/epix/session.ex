@@ -67,7 +67,8 @@ defmodule Epix.Session do
   the `git` executable and are disabled with a warning when the host has none.
   `:apis` (host-supplied Lua API tables, a list of `{module, arg}` implementing
   `Epix.Lua.Api`; installed into every Lua run and documented in the default
-  system prompt).
+  system prompt). `:lua_limits` (overrides for the per-run Lua resource limits,
+  e.g. `[max_instructions: 5_000_000]`; see `Epix.Lua.Runtime.limits/0`).
   `:id` (the session id, default a
   fresh UUID), `:persist` (a base directory; the session is saved to its **own**
   CubDB at `<dir>/<id>` — a separate backend from any kv `:store` — after each run
@@ -521,7 +522,8 @@ defmodule Epix.Session do
         web: opts[:web],
         git: opts[:git],
         fs: opts[:fs],
-        apis: opts[:apis]
+        apis: opts[:apis],
+        limits: opts[:lua_limits]
       )
 
     pid
