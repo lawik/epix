@@ -9,7 +9,8 @@ defmodule Epix.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       name: "Epix",
-      description: "TODO: write a proper description",
+      description: "A coding-agent harness where the model operates by writing sandboxed Lua.",
+      source_url: "https://github.com/lawik/epix",
       docs: docs(),
       package: package(),
       aliases: aliases(),
@@ -35,7 +36,7 @@ defmodule Epix.MixProject do
     [
       name: :epix,
       licenses: ["Apache-2.0"],
-      links: %{"GitHub" => "https://github.com/TODO/epix"}
+      links: %{"GitHub" => "https://github.com/lawik/epix"}
     ]
   end
 

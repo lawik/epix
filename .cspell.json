@@ -46,6 +46,21 @@
     "pyarrow",
     "rgba",
     "Segoe",
-    "topbar"
+    "topbar",
+    "hexdump",
+    "jsonable",
+    "revspec",
+    "cacheinfo",
+    "treeish",
+    "objectname",
+    "ONNX",
+    "Ortex",
+    "protectai",
+    "deberta",
+    "logits",
+    "argmax",
+    "pcall",
+    "pathspec",
+    "pathspecs"
   ]
 }

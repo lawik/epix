@@ -29,7 +29,7 @@ defmodule Epix.Store do
   @spec start_link(keyword()) :: Supervisor.on_start()
   def start_link(opts) do
     name = Keyword.fetch!(opts, :name)
-    Supervisor.start_link(__MODULE__, opts, name: supervisor(name))
+    Supervisor.start_link(__MODULE__, opts, name: new_name(name, "Supervisor"))
   end
 
   @impl true
@@ -38,8 +38,8 @@ defmodule Epix.Store do
     dir = Keyword.fetch!(opts, :dir)
 
     children = [
-      {Registry, keys: :unique, name: registry(name), meta: [dir: dir]},
-      {DynamicSupervisor, name: dynamic_supervisor(name), strategy: :one_for_one}
+      {Registry, keys: :unique, name: new_name(name, "Registry"), meta: [dir: dir]},
+      {DynamicSupervisor, name: new_name(name, "DynamicSupervisor"), strategy: :one_for_one}
     ]
 
     Supervisor.init(children, strategy: :rest_for_one)
@@ -101,7 +101,12 @@ defmodule Epix.Store do
   defp data_dir(base, namespace),
     do: Path.join(base, Base.url_encode64(namespace, padding: false))
 
-  defp supervisor(name), do: Module.concat(name, "Supervisor")
-  defp registry(name), do: Module.concat(name, "Registry")
-  defp dynamic_supervisor(name), do: Module.concat(name, "DynamicSupervisor")
+  # A store's process names derive from its name. They are created once, when
+  # the host starts the store; every lookup after that only resolves names that
+  # already exist, so a mistyped store name raises instead of minting atoms.
+  # credo:disable-for-next-line Credo.Check.Warning.UnsafeToAtom
+  defp new_name(name, suffix), do: Module.concat(name, suffix)
+
+  defp registry(name), do: Module.safe_concat(name, "Registry")
+  defp dynamic_supervisor(name), do: Module.safe_concat(name, "DynamicSupervisor")
 end

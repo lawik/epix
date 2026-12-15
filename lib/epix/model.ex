@@ -50,16 +50,24 @@ defmodule Epix.Model do
 
   # With a custom endpoint we use the inline-attrs form so an off-catalog model id
   # resolves cleanly — the string-spec path emits an "unverified model" warning
-  # for ids req_llm does not know. The provider segment is operator-supplied
-  # config, so turning it into an atom is bounded and safe.
+  # for ids req_llm does not know.
   def model(spec, base_url) when is_binary(spec) and is_binary(base_url) do
     case String.split(spec, ":", parts: 2) do
       [provider, id] ->
-        ReqLLM.model!(%{provider: String.to_atom(provider), id: id, base_url: base_url})
+        ReqLLM.model!(%{provider: provider!(provider), id: id, base_url: base_url})
 
       [id] ->
         ReqLLM.model!(%{provider: :openai, id: id, base_url: base_url})
     end
+  end
+
+  # Resolve the provider against req_llm's registry rather than minting an atom
+  # from config, so a typo is a clear error instead of a new atom.
+  defp provider!(name) do
+    Enum.find(ReqLLM.Providers.list(), &(Atom.to_string(&1) == name)) ||
+      raise ArgumentError,
+            "unknown req_llm provider #{inspect(name)} in model spec; " <>
+              "known providers: #{Enum.map_join(ReqLLM.Providers.list(), ", ", &Atom.to_string/1)}"
   end
 
   @doc "The API key from the `EPIX_API_KEY` environment variable."
