@@ -128,6 +128,280 @@ defmodule Epix.SessionTest do
     assert_receive {:event, {:lua_result, %{code: "return (", result: "ERROR: " <> _, ok: false}}}
   end
 
+  # Answers each model call with the next scripted turn.
+  defp scripted(turns) do
+    {:ok, agent} = Agent.start_link(fn -> turns end)
+    fn _ctx, _cfg, _rctx -> {:ok, Agent.get_and_update(agent, fn [t | rest] -> {t, rest} end)} end
+  end
+
+  defp tool_turn(calls) do
+    %Turn{
+      message: %Message{role: :assistant, content: [], tool_calls: calls},
+      tool_calls: calls,
+      finish_reason: :tool_calls
+    }
+  end
+
+  defp collect(emit_events \\ []) do
+    receive do
+      {:event, event} -> collect([event | emit_events])
+    after
+      0 -> Enum.reverse(emit_events)
+    end
+  end
+
+  defp emit_to_test do
+    test = self()
+    fn event -> send(test, {:event, event}) end
+  end
+
+  describe "Lua tool events" do
+    test "define and run carry the tool's source; unknown tools carry none" do
+      define =
+        tool_call(
+          "c1",
+          "lua_define_tool",
+          Jason.encode!(%{
+            name: "double",
+            description: "doubles n",
+            params: ["n"],
+            code: "return n * 2"
+          })
+        )
+
+      run = tool_call("c2", "lua_run_tool", ~s({"name":"double","arguments":{"n":21}}))
+      missing = tool_call("c3", "lua_run_tool", ~s({"name":"nope"}))
+      listing = tool_call("c4", "lua_list_tools", "{}")
+
+      session =
+        start(model_fun: scripted([tool_turn([define, run, missing, listing]), done_turn()]))
+
+      assert {:ok, "done"} = Session.run(session, "hi", emit: emit_to_test())
+      events = collect()
+
+      calls = for {:lua_call, call} <- events, do: call
+
+      assert [
+               %{tool: "lua_define_tool", code: "return n * 2"},
+               %{tool: "lua_run_tool", code: "return n * 2"}
+             ] = calls
+
+      assert {:lua_result, %{tool: "lua_run_tool", result: "42", ok: true}} in Enum.map(
+               events,
+               fn
+                 {:lua_result, r} -> {:lua_result, Map.take(r, [:tool, :result, :ok])}
+                 other -> other
+               end
+             )
+
+      # The unknown tool and the listing are dispatched but have no Lua source.
+      results = for {:tool_result, r} <- events, do: r
+      assert Enum.any?(results, &(&1.body =~ "no tool named"))
+      assert length(results) == 4
+    end
+  end
+
+  describe "compaction" do
+    test "a context over the threshold is summarized through the model" do
+      test = self()
+
+      model_fun = fn context, cfg, _rctx ->
+        if cfg.tools == [] do
+          [%{content: [%{text: prompt}]}] = context.messages
+          send(test, {:summarize, prompt})
+          {:ok, %{done_turn() | text: "they asked about a's"}}
+        else
+          send(test, {:model_saw, Enum.map(context.messages, & &1.role)})
+          {:ok, %{done_turn() | message: ReqLLM.Context.assistant("done")}}
+        end
+      end
+
+      session = start(model_fun: model_fun, context_window: 400, compaction_threshold: 0.5)
+
+      assert {:ok, "done"} = Session.run(session, String.duplicate("a", 2_000))
+      assert_receive {:model_saw, [:system, :user]}
+
+      assert {:ok, "done"} = Session.run(session, "next", emit: emit_to_test())
+
+      # The summarizer sees the older turn as a transcript...
+      assert_receive {:summarize, prompt}
+      assert prompt =~ "Summarize this conversation"
+      assert prompt =~ "user: aaaa"
+      assert prompt =~ "assistant: done"
+
+      # ...and the model then gets the summary in place of that turn.
+      assert_receive {:model_saw, [:system, :user, :user]}
+      assert {:compaction, %{reason: :threshold}} = List.keyfind(collect(), :compaction, 0)
+
+      [_system, summary | _] = Session.context(session).messages
+
+      assert [%{text: "[Summary of earlier conversation]\nthey asked about a's"}] =
+               summary.content
+    end
+
+    test "a huge transcript is capped before it reaches the summarizer" do
+      test = self()
+
+      model_fun = fn context, cfg, _rctx ->
+        if cfg.tools == [] do
+          [%{content: [%{text: prompt}]}] = context.messages
+          send(test, {:summarize, prompt})
+          {:ok, %{done_turn() | text: "short"}}
+        else
+          {:ok, done_turn()}
+        end
+      end
+
+      session = start(model_fun: model_fun, context_window: 4_000, compaction_threshold: 0.5)
+      assert {:ok, "done"} = Session.run(session, String.duplicate("a", 20_000))
+      assert {:ok, "done"} = Session.run(session, "next")
+
+      assert_receive {:summarize, prompt}
+      assert prompt =~ "...(earlier content elided)..."
+      assert String.length(prompt) < 13_000
+    end
+
+    test "a failing summarizer leaves the context as it was and the run goes on" do
+      model_fun = fn _context, cfg, _rctx ->
+        if cfg.tools == [], do: {:error, :summarizer_down}, else: {:ok, done_turn()}
+      end
+
+      session = start(model_fun: model_fun, context_window: 400, compaction_threshold: 0.5)
+      assert {:ok, "done"} = Session.run(session, String.duplicate("a", 2_000))
+      assert {:ok, "done"} = Session.run(session, "next")
+
+      roles = Enum.map(Session.context(session).messages, & &1.role)
+      assert roles == [:system, :user, :assistant, :user, :assistant]
+    end
+  end
+
+  describe "contained failures" do
+    test "a raising hook outside tool dispatch fails the run, not the session" do
+      session = start(model_fun: instant_model())
+      boom = fn _messages -> raise "transform exploded" end
+
+      assert {:error, {:run_crashed, "transform exploded"}} =
+               Session.run(session, "hi", transform_context: boom)
+
+      # The session is still usable and kept no half-finished turn.
+      assert {:ok, "done"} = Session.run(session, "again")
+    end
+
+    test "a throwing hook is contained the same way" do
+      session = start(model_fun: instant_model())
+
+      assert {:error, {:run_crashed, {:throw, :nope}}} =
+               Session.run(session, "hi", transform_context: fn _ -> throw(:nope) end)
+    end
+
+    test "a run process killed from outside still answers the caller" do
+      session = start(model_fun: blocking_model(self()))
+      task = Task.async(fn -> Session.run(session, "hi") end)
+      assert_receive :model_running, 1000
+
+      %{run: %{pid: run_pid}} = :sys.get_state(session)
+      Process.exit(run_pid, :kill)
+
+      assert {:error, {:run_crashed, :killed}} = Task.await(task)
+      assert %{running: false} = Session.status(session)
+    end
+
+    test "stray messages are ignored" do
+      session = start(model_fun: instant_model())
+      send(session, :unexpected)
+      assert {:ok, "done"} = Session.run(session, "hi")
+    end
+  end
+
+  describe "lifecycle" do
+    test "stopping a session stops the sandbox it started" do
+      session = start(model_fun: instant_model())
+      sandbox = Session.sandbox(session)
+      ref = Process.monitor(sandbox)
+
+      GenServer.stop(session)
+      assert_receive {:DOWN, ^ref, :process, ^sandbox, _reason}
+    end
+
+    test "a sandbox passed in belongs to the caller and outlives the session" do
+      {:ok, sandbox} = Epix.Lua.Sandbox.start_link()
+      session = start(model_fun: instant_model(), sandbox: sandbox)
+
+      GenServer.stop(session)
+      assert Process.alive?(sandbox)
+      assert {:ok, "2"} = Epix.Lua.Sandbox.eval(sandbox, "return 1 + 1")
+    end
+
+    test "stopping mid-run kills the run" do
+      session = start(model_fun: blocking_model(self()))
+      _task = Task.async(fn -> catch_exit(Session.run(session, "hi")) end)
+      assert_receive :model_running, 1000
+
+      %{run: %{pid: run_pid, steer: steer}} = :sys.get_state(session)
+      run_ref = Process.monitor(run_pid)
+      steer_ref = Process.monitor(steer)
+
+      GenServer.stop(session)
+      assert_receive {:DOWN, ^run_ref, :process, ^run_pid, :killed}
+      assert_receive {:DOWN, ^steer_ref, :process, ^steer, _reason}
+    end
+  end
+
+  describe "configuration" do
+    test "a custom :backend performs the model call" do
+      defmodule EchoBackend do
+        @behaviour Epix.Backend
+
+        @impl true
+        def call(context, config, _ctx) do
+          last = List.last(context.messages)
+          [%{text: text}] = last.content
+
+          {:ok,
+           %Epix.Loop.Turn{
+             message: ReqLLM.Context.assistant("echo: " <> text),
+             text: "echo: #{text} (#{config.model})",
+             finish_reason: :stop
+           }}
+        end
+      end
+
+      session = start(backend: EchoBackend, model: "local-model")
+      assert {:ok, "echo: ping (local-model)"} = Session.run(session, "ping")
+    end
+
+    test "a :system_prompt replaces the built-in one" do
+      session = start(model_fun: instant_model(), system_prompt: "You are terse.")
+
+      assert [%{role: :system, content: [%{text: "You are terse."}]}] =
+               Session.context(session).messages
+    end
+
+    test "status reports the model id for a req_llm model" do
+      session = start(model_fun: instant_model(), model: ReqLLM.model!("openai:gpt-4o"))
+      assert %{model: "gpt-4o", running: false, messages: 1} = Session.status(session)
+    end
+
+    test ":lua_limits reach the sandbox" do
+      loop = tool_call("c1", "lua_eval", ~s({"code":"for i = 1, 100000 do end return 1"}))
+
+      session =
+        start(
+          model_fun: scripted([tool_turn([loop]), done_turn()]),
+          lua_limits: [max_instructions: 1_000]
+        )
+
+      assert {:ok, "done"} = Session.run(session, "hi", emit: emit_to_test())
+      assert [result] = for({:tool_result, r} <- collect(), do: r.body)
+      assert result =~ "instruction budget exceeded"
+    end
+
+    test "save/1 is a no-op without :persist" do
+      session = start(model_fun: instant_model())
+      assert :ok = Session.save(session)
+    end
+  end
+
   defp tool_call(id, name, args_json) do
     %ToolCall{id: id, type: "function", function: %{name: name, arguments: args_json}}
   end

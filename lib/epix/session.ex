@@ -152,6 +152,8 @@ defmodule Epix.Session do
   @impl true
   def init(opts) do
     id = opts[:id] || generate_id()
+    # A sandbox passed in belongs to the caller; one started here is ours to stop.
+    owns_sandbox = opts[:sandbox] == nil
     sandbox = opts[:sandbox] || start_sandbox!(opts)
 
     caps = capabilities(opts)
@@ -173,6 +175,7 @@ defmodule Epix.Session do
       id: id,
       session_db: session_db,
       sandbox: sandbox,
+      owns_sandbox: owns_sandbox,
       context: restore_or_new(session_db, sandbox, system),
       config: build_config(opts),
       verbose: opts[:verbose] || false,
@@ -189,9 +192,26 @@ defmodule Epix.Session do
     {:ok, state}
   end
 
+  # A normal stop does not take linked processes down with it, so stop what the
+  # session started: an in-flight run, its own sandbox, and its session db. The
+  # sandbox is shut down rather than asked to stop, so a long Lua run (a slow web
+  # request, say) cannot hold up the stop.
   @impl true
-  def terminate(_reason, %{session_db: db}) when is_pid(db), do: CubDB.stop(db)
-  def terminate(_reason, _state), do: :ok
+  def terminate(_reason, state) do
+    if state.run do
+      Process.exit(state.run.pid, :kill)
+      shutdown_linked(state.run.steer)
+    end
+
+    if is_pid(state.session_db), do: CubDB.stop(state.session_db)
+    if state.owns_sandbox, do: shutdown_linked(state.sandbox)
+    :ok
+  end
+
+  defp shutdown_linked(pid) do
+    Process.unlink(pid)
+    Process.exit(pid, :shutdown)
+  end
 
   # Both `git` and `fs` are backed by the `git` executable, so each is enabled only
   # when it is configured *and* git is on PATH. A grant on a host without `git` is
