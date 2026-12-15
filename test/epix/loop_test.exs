@@ -10,7 +10,7 @@ defmodule Epix.LoopTest do
   alias Epix.Loop
   alias Epix.Loop.{Config, Turn}
   alias Epix.Runner
-  alias ReqLLM.{Context, Message, ToolCall}
+  alias ReqLLM.{Context, Message, Message.ContentPart, ToolCall}
 
   defp tool_call(id, name, args_json) do
     %ToolCall{id: id, type: "function", function: %{name: name, arguments: args_json}}
@@ -95,7 +95,69 @@ defmodule Epix.LoopTest do
       # content is [] but the 100-char args + 8-char name must be counted: 108/4 = 27.
       assert Loop.estimate_tokens([assistant_with_call(call)]) == 27
     end
+
+    test "estimate_tokens counts only text parts, and skips messages without a content list" do
+      parts = [
+        ContentPart.text(String.duplicate("a", 40)),
+        ContentPart.image_url("https://example.com/cat.png"),
+        ContentPart.text(String.duplicate("b", 40))
+      ]
+
+      messages = [
+        %Message{role: :user, content: parts},
+        %Message{role: :assistant, content: nil},
+        %{role: :user}
+      ]
+
+      # Only the 80 text bytes count: 80/4 = 20.
+      assert Loop.estimate_tokens(messages) == 20
+      assert Loop.estimate_tokens([]) == 0
+    end
+
+    test "inject_user appends each entry as a user message and re-enters the model phase" do
+      done = init_state() |> Loop.apply_turn(%Turn{message: assistant_msg(), text: "ok"})
+      assert done.phase == :done
+
+      state = Loop.inject_user(done, ["first", [ContentPart.text("second")]])
+
+      assert state.phase == :model
+      assert {:call_model, _} = Loop.next(state)
+
+      assert Enum.map(state.context.messages, & &1.role) ==
+               [:user, :assistant, :user, :user]
+
+      assert state.context.messages |> Enum.take(-2) |> Enum.map(&part_text/1) ==
+               ["first", "second"]
+    end
+
+    test "inject_user with no entries leaves a finished run finished" do
+      done = init_state() |> Loop.apply_turn(%Turn{message: assistant_msg(), text: "ok"})
+
+      assert Loop.inject_user(done, []) == done
+      assert {:halt, {:ok, "ok"}, _} = Loop.next(done)
+    end
+
+    test "hitting max_steps halts with the turn's text and keeps the unrun calls" do
+      call = tool_call("c1", "lua_eval", "{}")
+
+      turn = %Turn{
+        message: assistant_with_call(call),
+        tool_calls: [call],
+        text: "still working",
+        finish_reason: :tool_calls
+      }
+
+      state = %{init_state(max_steps: 3) | step: 3} |> Loop.apply_turn(turn)
+
+      assert {:halt, {:ok, "still working"}, ^state} = Loop.next(state)
+      assert state.stop_reason == :max_steps
+      assert state.pending_calls == [call]
+      # The assistant turn is kept in the context even though its calls never ran.
+      assert List.last(state.context.messages) == turn.message
+    end
   end
+
+  defp part_text(message), do: Enum.map_join(message.content, "", & &1.text)
 
   describe "Runner.run/4 with fakes" do
     test "runs a tool then returns the final answer" do
@@ -414,10 +476,13 @@ defmodule Epix.LoopTest do
 
     # Barrier tool: blocks until all `n` tools are concurrently in flight, so the
     # concurrency check is deterministic (no reliance on sleep/overlap timing).
+    # It waits on the high-water mark, not the live count: no tool leaves before
+    # the mark reaches `n`, and a straggler must not wait out the timeout after
+    # an earlier tool has already passed the barrier and decremented.
     defp barrier_tool(gauge, n) do
       fn call, _rctx ->
         Agent.update(gauge, fn {c, m} -> {c + 1, max(m, c + 1)} end)
-        wait_for(fn -> elem(Agent.get(gauge, & &1), 0) >= n end, 1000)
+        wait_for(fn -> elem(Agent.get(gauge, & &1), 1) >= n end, 1000)
         Agent.update(gauge, fn {c, m} -> {c - 1, m} end)
         call.function.name
       end

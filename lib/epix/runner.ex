@@ -70,17 +70,17 @@ defmodule Epix.Runner do
     end
   end
 
-  # A normally-completed run can be resumed by follow-up messages, bounded by
-  # max_follow_ups so a misbehaving follow-up source cannot loop forever.
+  # A normally-completed run is resumed by steering that arrived during its final
+  # model call (accepted, so it must not be dropped), then by follow-up messages,
+  # bounded by max_follow_ups so a misbehaving follow-up source cannot loop forever.
   defp step({:halt, {:ok, _} = result, state}, %Run{} = run) do
-    case run.hooks.follow_up.() do
-      contents when contents != [] and state.follow_ups < state.config.max_follow_ups ->
-        run.ctx.emit.({:follow_up, %{count: length(contents)}})
-        state = %{state | follow_ups: state.follow_ups + 1}
-        drive(Loop.inject_user(state, contents), run)
+    case run.hooks.steering.() do
+      [] ->
+        follow_up_or_halt(result, state, run)
 
-      _none_or_capped ->
-        {result, state}
+      steered ->
+        run.ctx.emit.({:steering, %{count: length(steered)}})
+        drive(Loop.inject_user(state, steered), run)
     end
   end
 
@@ -144,6 +144,18 @@ defmodule Epix.Runner do
     emit.({:cancelled, %{step: state.step}})
     cancelled = Loop.cancel(state)
     {Loop.result(cancelled), cancelled}
+  end
+
+  defp follow_up_or_halt(result, state, %Run{} = run) do
+    case run.hooks.follow_up.() do
+      contents when contents != [] and state.follow_ups < state.config.max_follow_ups ->
+        run.ctx.emit.({:follow_up, %{count: length(contents)}})
+        state = %{state | follow_ups: state.follow_ups + 1}
+        drive(Loop.inject_user(state, contents), run)
+
+      _none_or_capped ->
+        {result, state}
+    end
   end
 
   defp pull_steering(state, %Run{ctx: ctx, hooks: hooks}) do
@@ -213,10 +225,13 @@ defmodule Epix.Runner do
   defp overflow?(reason), do: overflow_text?(inspect(reason))
 
   # Require a subject word and a limit word to co-occur, to avoid misclassifying
-  # an unrelated error that merely mentions "context" or "tokens".
+  # an unrelated error that merely mentions "context" or "tokens". A rate limit
+  # ("would exceed the rate limit of 30,000 input tokens per minute") reads the
+  # same way but is not an overflow: compacting for it would throw history away.
   defp overflow_text?(text) do
     text = String.downcase(text)
     subject = String.contains?(text, ["context", "prompt", "token"])
+    rate_limited = String.contains?(text, ["rate limit", "rate_limit", "per minute"])
 
     limit =
       String.contains?(text, [
@@ -228,7 +243,7 @@ defmodule Epix.Runner do
         "context_length_exceeded"
       ])
 
-    subject and limit
+    subject and limit and not rate_limited
   end
 
   defp run_one(call, %Run{ctx: ctx} = run) do
@@ -246,7 +261,7 @@ defmodule Epix.Runner do
     if Abort.cancelled?(ctx.abort) do
       "Tool not run: cancelled"
     else
-      hooks.after_tool_call.(call, run_or_block(call, run))
+      call |> hooks.after_tool_call.(run_or_block(call, run)) |> to_body()
     end
   rescue
     exception -> "Tool crashed: #{Exception.message(exception)}"
@@ -263,6 +278,11 @@ defmodule Epix.Runner do
       other -> "Tool blocked: before_tool_call returned #{inspect(other)}"
     end
   end
+
+  # A tool result is text for the model; a host tool_fun or hook returning some
+  # other term gets its inspected form rather than crashing the run later on.
+  defp to_body(body) when is_binary(body), do: body
+  defp to_body(other), do: inspect(other)
 
   defp summarize(turn) do
     calls = Enum.map(turn.tool_calls, &%{name: &1.function.name, args: &1.function.arguments})
