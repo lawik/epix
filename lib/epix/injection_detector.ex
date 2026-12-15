@@ -26,7 +26,8 @@ defmodule Epix.InjectionDetector do
       {:error, {:prompt_detected, stage, message}}
 
   where `stage` is `:basic_detector` or `:model_detector`. A clean text returns
-  `:ok`. The model stage failing to *run* (network/provider error) returns
+  `:ok`. The model stage failing to *run* (a network or provider error), or
+  answering without a well-formed verdict, returns
   `{:error, {:detector_unavailable, reason}}` — distinct from a detection — so a
   caller can decide whether to fail open or closed.
 
@@ -221,10 +222,18 @@ defmodule Epix.InjectionDetector do
       max_retries: Keyword.get(opts, :max_retries, 1)
     ]
 
-    case generate.(model, context, request_opts) do
+    case safe_generate(generate, model, context, request_opts) do
       {:ok, response} -> interpret(response)
       {:error, reason} -> {:error, {:detector_unavailable, reason}}
     end
+  end
+
+  # A provider that raises (a bad model spec, a client bug) leaves the content
+  # unchecked, which is "unavailable", not a crash in the caller's fetch path.
+  defp safe_generate(generate, model, context, opts) do
+    generate.(model, context, opts)
+  rescue
+    exception -> {:error, exception}
   end
 
   @doc "The req_llm `prompt_detected` tool offered to the model. Exposed for tests."
@@ -262,20 +271,24 @@ defmodule Epix.InjectionDetector do
 
   # --- internals ---
 
+  # Only an explicit `detected: false` passes. Anything short of a well-formed
+  # verdict (prose instead of the tool call, another tool, truncated or missing
+  # arguments) is inconclusive, never clean: this guard fails closed.
   defp interpret(response) do
     case Response.tool_calls(response) do
-      [call | _] ->
+      [%{function: %{name: "prompt_detected"}} = call | _] ->
         args = tool_args(call)
 
-        if detected?(args["detected"]) do
-          {:error, {:prompt_detected, :model_detector, detection_message(args)}}
-        else
-          :ok
+        case verdict(args["detected"]) do
+          :detected -> {:error, {:prompt_detected, :model_detector, detection_message(args)}}
+          :clean -> :ok
+          :malformed -> {:error, {:detector_unavailable, :malformed_verdict}}
         end
 
+      [_other | _] ->
+        {:error, {:detector_unavailable, :unexpected_tool_call}}
+
       [] ->
-        # The model answered in prose instead of calling the forced tool. We have
-        # no structured verdict, so treat it as inconclusive rather than clean.
         {:error, {:detector_unavailable, :no_tool_call}}
     end
   end
@@ -293,9 +306,9 @@ defmodule Epix.InjectionDetector do
     end
   end
 
-  defp detected?(true), do: true
-  defp detected?("true"), do: true
-  defp detected?(_), do: false
+  defp verdict(detected) when detected in [true, "true"], do: :detected
+  defp verdict(detected) when detected in [false, "false"], do: :clean
+  defp verdict(_detected), do: :malformed
 
   defp detection_message(%{"explanation" => e}) when is_binary(e) and e != "",
     do: "The model flagged manipulation of agents: " <> e
