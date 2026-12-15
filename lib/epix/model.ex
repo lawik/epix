@@ -26,7 +26,7 @@ defmodule Epix.Model do
   option was given, rather than assuming a provider.
   """
   @spec default() :: struct()
-  def default do
+  def default() do
     spec =
       System.get_env("EPIX_MODEL") ||
         raise """
@@ -64,7 +64,7 @@ defmodule Epix.Model do
 
   @doc "The API key from the `EPIX_API_KEY` environment variable."
   @spec api_key() :: String.t() | nil
-  def api_key, do: System.get_env("EPIX_API_KEY")
+  def api_key(), do: System.get_env("EPIX_API_KEY")
 
   @doc """
   A `[model:, api_key:]` keyword built from the `EPIX_*` environment, ready to
@@ -77,7 +77,7 @@ defmodule Epix.Model do
       Epix.start_session([verbose: true] ++ Epix.Model.from_env())
   """
   @spec from_env() :: keyword()
-  def from_env, do: [model: default(), api_key: api_key()]
+  def from_env(), do: [model: default(), api_key: api_key()]
 
   @doc """
   A `[model:, api_key:]` keyword for the **injection detector**, decoupled from
@@ -99,7 +99,7 @@ defmodule Epix.Model do
       Epix.InjectionDetector.detect(text, Epix.Model.detector_from_env())
   """
   @spec detector_from_env() :: keyword()
-  def detector_from_env do
+  def detector_from_env() do
     spec =
       System.get_env("EPIX_DETECTOR_MODEL") || System.get_env("EPIX_MODEL") ||
         raise """

@@ -19,7 +19,7 @@ defmodule Epix.SessionStore do
 
   @record_key :record
 
-  @type record :: %{
+  @type session_record :: %{
           messages: [ReqLLM.Message.t()],
           namespaces: [String.t()],
           updated_at: integer()
@@ -30,11 +30,11 @@ defmodule Epix.SessionStore do
   def open(base_dir, id), do: CubDB.start_link(data_dir: Path.join(base_dir, id))
 
   @doc "Loads the session record from an open session db, or `nil` if none yet."
-  @spec load(pid()) :: record() | nil
+  @spec load(pid()) :: session_record() | nil
   def load(db), do: CubDB.get(db, @record_key)
 
   @doc "Writes the session record to an open session db."
-  @spec save(pid(), record()) :: :ok
+  @spec save(pid(), session_record()) :: :ok
   def save(db, record), do: CubDB.put(db, @record_key, record)
 
   @doc "Lists the session ids that have storage under `base_dir` (the index)."

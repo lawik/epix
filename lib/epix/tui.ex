@@ -483,7 +483,7 @@ defmodule Epix.Tui do
       [word]
     else
       case split_columns(word, width) do
-        {"", rest} ->
+        {"", _rest} ->
           # First grapheme alone is wider than the row: force one through.
           {first, tail} = String.split_at(word, 1)
           [first | break_word(tail, width)]
