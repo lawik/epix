@@ -4,6 +4,57 @@ defmodule Epix.SystemPromptTest do
 
   alias Epix.SystemPrompt
 
+  defmodule LedApi do
+    @behaviour Epix.Lua.Api
+
+    @impl true
+    def install(lua, _arg), do: lua
+
+    @impl true
+    def docs(%{pin: pin}), do: "- `led.set(on)` — switch the LED on pin #{pin}.\n\n"
+  end
+
+  defmodule ClockApi do
+    @behaviour Epix.Lua.Api
+
+    @impl true
+    def install(lua, _arg), do: lua
+
+    @impl true
+    def docs(_arg), do: "- `clock.tick()` — advance the host clock."
+  end
+
+  defmodule UndocumentedApi do
+    @behaviour Epix.Lua.Api
+
+    @impl true
+    def install(lua, _arg), do: lua
+
+    @impl true
+    def docs(_arg), do: "  \n"
+  end
+
+  test "host API extensions are documented, in order, before the tool list" do
+    prompt = SystemPrompt.build(apis: [{LedApi, %{pin: 17}}, {ClockApi, nil}])
+
+    assert prompt =~
+             "The host also provides:\n\n" <>
+               "- `led.set(on)` — switch the LED on pin 17.\n" <>
+               "- `clock.tick()` — advance the host clock.\n"
+
+    {extensions, _} = :binary.match(prompt, "The host also provides:")
+    {tools, _} = :binary.match(prompt, "## Your tools")
+    assert extensions < tools
+  end
+
+  test "extensions without docs, or no extensions, add no section" do
+    for apis <- [[{UndocumentedApi, nil}], [], nil] do
+      prompt = SystemPrompt.build(apis: apis)
+      refute prompt =~ "The host also provides", inspect(apis)
+      assert prompt == SystemPrompt.build()
+    end
+  end
+
   test "always-on utilities (time, bytes) are documented with no capabilities" do
     prompt = SystemPrompt.build()
     assert prompt =~ "time.now()"

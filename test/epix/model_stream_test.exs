@@ -95,7 +95,10 @@ defmodule Epix.ModelStreamTest do
     end
 
     test "contains a crashing request as {:error, {:model_crashed, _}}" do
-      assert {:error, {:model_crashed, _}} = ModelStream.run(fn -> raise "kaboom" end, rctx())
+      # The worker's crash report is expected; keep it out of the test output.
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, {:model_crashed, _}} = ModelStream.run(fn -> raise "kaboom" end, rctx())
+      end)
     end
 
     test "a pre-cancelled run returns :cancelled and calls the stream's cancel" do
