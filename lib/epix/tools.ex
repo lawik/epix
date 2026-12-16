@@ -83,12 +83,32 @@ defmodule Epix.Tools do
     ]
   end
 
+  # The string arguments each tool cannot run without. A call missing one is
+  # answered with what it lacks rather than routed, so a model that dropped or
+  # misnamed an argument learns which, instead of reading that its tool does not
+  # exist.
+  @needs %{
+    "lua_eval" => ["code"],
+    "lua_define_tool" => ["name", "code"],
+    "lua_run_tool" => ["name"]
+  }
+
   @doc "Routes a tool call (by name) into the sandbox. Returns `{:ok | :error, text}`."
   @spec dispatch(String.t(), map(), GenServer.server()) ::
           {:ok, String.t()} | {:error, String.t()}
-  def dispatch("lua_eval", %{"code" => code}, sandbox), do: Sandbox.eval(sandbox, code)
+  def dispatch(name, args, sandbox) do
+    case Enum.reject(Map.get(@needs, name, []), &is_binary(args[&1])) do
+      [] ->
+        route(name, args, sandbox)
 
-  def dispatch("lua_define_tool", args, sandbox) do
+      lacking ->
+        {:error, "#{name} needs #{Enum.map_join(lacking, " and ", &"`#{&1}`")} as a string"}
+    end
+  end
+
+  defp route("lua_eval", %{"code" => code}, sandbox), do: Sandbox.eval(sandbox, code)
+
+  defp route("lua_define_tool", args, sandbox) do
     case Sandbox.define_tool(
            sandbox,
            args["name"],
@@ -101,11 +121,11 @@ defmodule Epix.Tools do
     end
   end
 
-  def dispatch("lua_run_tool", args, sandbox) do
+  defp route("lua_run_tool", args, sandbox) do
     Sandbox.run_tool(sandbox, args["name"], args["arguments"] || %{})
   end
 
-  def dispatch("lua_list_tools", _args, sandbox) do
+  defp route("lua_list_tools", _args, sandbox) do
     case Sandbox.list_tools(sandbox) do
       [] ->
         {:ok, "No tools defined yet."}
@@ -118,14 +138,14 @@ defmodule Epix.Tools do
     end
   end
 
-  def dispatch("list_namespaces", _args, sandbox) do
+  defp route("list_namespaces", _args, sandbox) do
     case Sandbox.namespaces(sandbox) do
       [] -> {:ok, "No namespaces are currently accessible."}
       namespaces -> {:ok, Enum.map_join(namespaces, "\n", &"- #{&1}")}
     end
   end
 
-  def dispatch(name, _args, _sandbox), do: {:error, "unknown tool: #{name}"}
+  defp route(name, _args, _sandbox), do: {:error, "unknown tool: #{name}"}
 
   defp tool!(opts) do
     Tool.new!(Keyword.put(opts, :callback, &__MODULE__.stub/1))

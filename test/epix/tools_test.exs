@@ -59,6 +59,23 @@ defmodule Epix.ToolsTest do
     assert message =~ "unknown tool"
   end
 
+  test "a call missing an argument its tool needs says which, not that the tool is unknown",
+       %{sandbox: s} do
+    assert Tools.dispatch("lua_eval", %{}, s) == {:error, "lua_eval needs `code` as a string"}
+
+    assert Tools.dispatch("lua_eval", %{"code" => 42}, s) ==
+             {:error, "lua_eval needs `code` as a string"}
+
+    assert Tools.dispatch("lua_define_tool", %{"description" => "d"}, s) ==
+             {:error, "lua_define_tool needs `name` and `code` as a string"}
+
+    assert Tools.dispatch("lua_run_tool", %{"arguments" => %{}}, s) ==
+             {:error, "lua_run_tool needs `name` as a string"}
+
+    # Nothing was defined by the rejected call.
+    assert {:ok, "No tools defined yet."} = Tools.dispatch("lua_list_tools", %{}, s)
+  end
+
   test "a sandbox error is surfaced as an error tuple", %{sandbox: s} do
     assert {:error, _message} = Tools.dispatch("lua_eval", %{"code" => "return ("}, s)
   end

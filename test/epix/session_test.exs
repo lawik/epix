@@ -37,12 +37,13 @@ defmodule Epix.SessionTest do
     session
   end
 
-  test "decode_args parses JSON objects and defaults malformed/empty input to %{}" do
-    assert Session.decode_args(~s({"x": 1, "y": "z"})) == %{"x" => 1, "y" => "z"}
-    assert Session.decode_args("{not json") == %{}
-    assert Session.decode_args(nil) == %{}
-    assert Session.decode_args("") == %{}
-    assert Session.decode_args("[1, 2]") == %{}
+  test "parse_args takes JSON objects and names what is wrong with anything else" do
+    assert Session.parse_args(~s({"x": 1, "y": "z"})) == {:ok, %{"x" => 1, "y" => "z"}}
+    assert Session.parse_args(%{"x" => 1}) == {:ok, %{"x" => 1}}
+    assert Session.parse_args(nil) == {:ok, %{}}
+    assert Session.parse_args("") == {:ok, %{}}
+    assert {:error, "the arguments are not valid JSON (" <> _} = Session.parse_args("{not json")
+    assert Session.parse_args("[1, 2]") == {:error, "the arguments are JSON but not an object"}
   end
 
   test "a run completes off the call path and updates the context" do
@@ -153,6 +154,23 @@ defmodule Epix.SessionTest do
   defp emit_to_test do
     test = self()
     fn event -> send(test, {:event, event}) end
+  end
+
+  describe "malformed tool calls" do
+    test "arguments that are not a JSON object are reported as such, and nothing runs" do
+      bad = tool_call("c1", "lua_eval", ~s({"code": "return 1"))
+      list = tool_call("c2", "lua_eval", "[1]")
+      session = start(model_fun: scripted([tool_turn([bad, list]), done_turn()]))
+
+      assert {:ok, "done"} = Session.run(session, "hi", emit: emit_to_test())
+      events = collect()
+
+      assert [first, second] = for({:tool_result, r} <- events, do: r.body)
+      assert first =~ "ERROR: the arguments are not valid JSON ("
+      assert first =~ "Send the call again with a valid JSON object."
+      assert second =~ "ERROR: the arguments are JSON but not an object."
+      refute Enum.any?(events, &match?({:lua_call, _}, &1))
+    end
   end
 
   describe "Lua tool events" do

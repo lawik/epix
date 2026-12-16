@@ -440,31 +440,38 @@ defmodule Epix.Session do
   defp tool_fun(sandbox) do
     fn call, rctx ->
       name = call.function.name
-      args = decode_args(call.function.arguments)
-      code = lua_code(name, args, sandbox)
 
-      # Emit the Lua source about to be compiled/run *before* dispatch, so it is
-      # visible even if the code errors or hangs.
-      if code, do: rctx.emit.({:lua_call, %{tool: name, code: code}})
+      case parse_args(call.function.arguments) do
+        {:ok, args} -> run_tool_call(name, args, sandbox, rctx)
+        {:error, reason} -> "ERROR: #{reason}. Send the call again with a valid JSON object."
+      end
+    end
+  end
 
-      result = Tools.dispatch(name, args, sandbox)
+  defp run_tool_call(name, args, sandbox, rctx) do
+    code = lua_code(name, args, sandbox)
 
-      body =
-        case result do
-          {:ok, text} -> text
-          {:error, message} -> "ERROR: #{message}"
-        end
+    # Emit the Lua source about to be compiled/run *before* dispatch, so it is
+    # visible even if the code errors or hangs.
+    if code, do: rctx.emit.({:lua_call, %{tool: name, code: code}})
 
-      # Emit the return value and whether it ran cleanly, so a failing Lua run is
-      # obvious rather than buried in the tool result text.
-      if code do
-        rctx.emit.(
-          {:lua_result, %{tool: name, code: code, result: body, ok: match?({:ok, _}, result)}}
-        )
+    result = Tools.dispatch(name, args, sandbox)
+
+    body =
+      case result do
+        {:ok, text} -> text
+        {:error, message} -> "ERROR: #{message}"
       end
 
-      body
+    # Emit the return value and whether it ran cleanly, so a failing Lua run is
+    # obvious rather than buried in the tool result text.
+    if code do
+      rctx.emit.(
+        {:lua_result, %{tool: name, code: code, result: body, ok: match?({:ok, _}, result)}}
+      )
     end
+
+    body
   end
 
   # The Lua source a Lua tool call will compile/run, or nil for a non-Lua tool.
@@ -527,15 +534,24 @@ defmodule Epix.Session do
   defp message_text(_message), do: ""
 
   @doc false
-  # Tool arguments arrive as a JSON string; malformed/empty defaults to an empty
-  # map so a bad model emission degrades to a missing-arg error, not a crash.
-  @spec decode_args(String.t() | nil) :: map()
-  def decode_args(json) when json in [nil, ""], do: %{}
+  # Tool arguments arrive as a JSON string (a backend may hand over a map). No
+  # arguments is an empty object; anything that is not a JSON object is an error
+  # the model is told about, since running the tool with no arguments would only
+  # report a missing argument the model did send.
+  @spec parse_args(String.t() | map() | nil) :: {:ok, map()} | {:error, String.t()}
+  def parse_args(args) when is_map(args), do: {:ok, args}
+  def parse_args(json) when json in [nil, ""], do: {:ok, %{}}
 
-  def decode_args(json) do
+  def parse_args(json) when is_binary(json) do
     case Jason.decode(json) do
-      {:ok, %{} = map} -> map
-      _ -> %{}
+      {:ok, %{} = map} ->
+        {:ok, map}
+
+      {:ok, _other} ->
+        {:error, "the arguments are JSON but not an object"}
+
+      {:error, error} ->
+        {:error, "the arguments are not valid JSON (#{Exception.message(error)})"}
     end
   end
 
