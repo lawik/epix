@@ -4,9 +4,10 @@ defmodule Epix.Tui do
 
   The Solve controller stays the source of truth for the transcript; this
   module holds only view-local state (input draft and cursor, history, scroll
-  offset, terminal size). Solve pushes `%Solve.Message{}` updates to the
-  runtime process, which forwards them here via `handle_info/2` - the TermUI
-  runtime hands any message it does not recognize to the root module.
+  offset, terminal size, and each message's rendered rows). Solve pushes
+  `%Solve.Message{}` updates to the runtime process, which forwards them here
+  via `handle_info/2` - the TermUI runtime hands any message it does not
+  recognize to the root module.
 
   Assistant messages render as markdown (headings, emphasis, code fences with
   makeup highlighting where a lexer exists, links as underlined text with the
@@ -68,7 +69,7 @@ defmodule Epix.Tui do
     chat = Solve.subscribe(app, :chat, self())
     {width, height} = initial_dimensions(opts)
 
-    %{
+    relayout(%{
       app: app,
       chat: chat,
       input: "",
@@ -78,9 +79,10 @@ defmodule Epix.Tui do
       stash: "",
       scroll: 0,
       expanded: false,
+      rendered: [],
       width: width,
       height: height
-    }
+    })
   end
 
   # The runtime passes :dimensions on newer term_ui; fall back to asking the
@@ -191,7 +193,7 @@ defmodule Epix.Tui do
     {%{state | scroll: clamp(state.scroll + delta, 0, max_scroll(state))}, []}
   end
 
-  def update(:toggle_expand, state), do: {%{state | expanded: not state.expanded}, []}
+  def update(:toggle_expand, state), do: {relayout(%{state | expanded: not state.expanded}), []}
 
   def update(:submit, state) do
     case String.trim(state.input) do
@@ -225,7 +227,7 @@ defmodule Epix.Tui do
   end
 
   def update({:resize, width, height}, state) do
-    state = %{state | width: width, height: height}
+    state = relayout(%{state | width: width, height: height})
     {%{state | scroll: clamp(state.scroll, 0, max_scroll(state))}, []}
   end
 
@@ -246,7 +248,7 @@ defmodule Epix.Tui do
         %Solve.Message{type: :update, payload: %Solve.Update{exposed_state: chat}},
         state
       ) do
-    %{state | chat: chat}
+    relayout(%{state | chat: chat})
   end
 
   def handle_info(_message, state), do: state
@@ -296,7 +298,7 @@ defmodule Epix.Tui do
 
     visible =
       state
-      |> transcript_rows(width)
+      |> transcript_rows()
       |> Enum.drop(-state.scroll)
       |> Enum.take(-transcript_height)
 
@@ -322,9 +324,40 @@ defmodule Epix.Tui do
 
   # --- transcript (each row is a styled line: a list of {text, style} spans) ---
 
-  defp transcript_rows(state, width) do
-    Enum.flat_map(state.chat.messages, &message_rows(&1, width, state.expanded))
+  # `rendered` caches each message's rows, in transcript order, as {key, rows}.
+  # relayout/1 refreshes it whenever messages, width or expansion change
+  # (handle_info/2, resize, Ctrl+O), so view/1 and max_scroll/1 only look rows
+  # up. A message renders again only when its key changed, such as the one
+  # still streaming. Entries match by position: the projection only appends
+  # messages or updates them in place.
+  defp relayout(state), do: %{state | rendered: render_messages(state)}
+
+  defp transcript_rows(state) do
+    state |> render_messages() |> Enum.flat_map(fn {_key, rows} -> rows end)
   end
+
+  defp render_messages(%{chat: %{messages: messages}, rendered: cached} = state) do
+    render_messages(messages, cached, state.width, state.expanded)
+  end
+
+  defp render_messages([], _cached, _width, _expanded), do: []
+
+  defp render_messages([message | messages], cached, width, expanded) do
+    key = row_key(message, width, expanded)
+
+    {rows, cached} =
+      case cached do
+        [{^key, rows} | rest] -> {rows, rest}
+        [_stale | rest] -> {message_rows(message, width, expanded), rest}
+        [] -> {message_rows(message, width, expanded), []}
+      end
+
+    [{key, rows} | render_messages(messages, cached, width, expanded)]
+  end
+
+  # Expansion changes only tool entries, so Ctrl+O leaves prose cached.
+  defp row_key(%{role: :tool} = message, width, expanded), do: {message, width, expanded}
+  defp row_key(message, width, _expanded), do: {message, width}
 
   defp message_rows(%{role: :user, text: body}, width, _expanded) do
     rows("» " <> body, width, @user_style) ++ [[{"", nil}]]
@@ -433,9 +466,9 @@ defmodule Epix.Tui do
     input |> String.graphemes() |> Enum.split(cursor)
   end
 
-  defp max_scroll(%{width: width} = state) do
+  defp max_scroll(state) do
     {transcript_height, _status_height, _input} = frame(state)
-    max(length(transcript_rows(state, width)) - transcript_height, 0)
+    max(length(transcript_rows(state)) - transcript_height, 0)
   end
 
   defp clamp(value, low, high), do: value |> max(low) |> min(high)

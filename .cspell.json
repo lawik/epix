@@ -69,6 +69,7 @@
     "hexdumps",
     "gsub",
     "setmetatable",
-    "rawget"
+    "rawget",
+    "relayout"
   ]
 }

@@ -71,6 +71,20 @@ defmodule Epix.TuiTest do
 
   defp with_messages(state, messages), do: %{state | chat: %{state.chat | messages: messages}}
 
+  # Delivers messages the way the runtime does: a Solve update via handle_info.
+  defp push(state, messages) do
+    chat = %{state.chat | messages: messages}
+    update = %Solve.Update{app: state.app, controller_name: :chat, exposed_state: chat}
+    Tui.handle_info(%Solve.Message{type: :update, payload: update}, state)
+  end
+
+  # Swaps the cached rows of the message at `index` for a marker: the marker
+  # stays on screen for as long as that message is not rendered again.
+  defp plant_marker(state, index, label) do
+    marker = for n <- 1..3, do: [{"#{label} #{n}", nil}]
+    %{state | rendered: List.update_at(state.rendered, index, fn {key, _} -> {key, marker} end)}
+  end
+
   defp lines_at(state, width, height, messages) do
     {state, []} = Tui.update({:resize, width, height}, state)
     state |> with_messages(messages) |> Tui.view() |> texts()
@@ -563,6 +577,59 @@ defmodule Epix.TuiTest do
 
       assert state.scroll == 0
       assert rendered(state) =~ "message number 20"
+    end
+  end
+
+  describe "render cache" do
+    setup do
+      state = start_state(reply_model("unused"))
+      {state, []} = Tui.update({:resize, 40, 60}, state)
+      code = Enum.map_join(1..10, "\n", &"line #{&1}")
+      tool = %{role: :tool, name: "t", code: code, result: "4", ok: true, done: true}
+      messages = [%{role: :user, text: "first"}, tool, %{role: :assistant, text: "stream"}]
+      %{state: push(state, messages), messages: messages}
+    end
+
+    test "only a message whose text changed is rendered again", %{state: state, messages: msgs} do
+      [first, tool, reply] = msgs
+      state = state |> plant_marker(0, "cached user") |> plant_marker(1, "cached tool")
+
+      state = push(state, [first, tool, %{reply | text: "stream *more*"}])
+      out = rendered(state)
+
+      assert out =~ "cached user 1"
+      assert out =~ "cached tool 1"
+      refute out =~ "» first"
+      assert out =~ "stream more"
+    end
+
+    test "Ctrl+O renders tool entries again but keeps prose cached", %{state: state} do
+      state = state |> plant_marker(0, "cached user") |> plant_marker(2, "cached reply")
+      {state, []} = Tui.update(:toggle_expand, state)
+      out = rendered(state)
+
+      assert out =~ "line 10"
+      assert out =~ "cached user 1"
+      assert out =~ "cached reply 1"
+    end
+
+    test "a new width renders everything again", %{state: state} do
+      state = plant_marker(state, 0, "cached user")
+      {state, []} = Tui.update({:resize, 41, 60}, state)
+      out = rendered(state)
+
+      assert out =~ "» first"
+      refute out =~ "cached user"
+    end
+
+    test "scrolling measures the transcript from the cache", %{state: state} do
+      # The marker is three rows where "» first" took two, so page up reaches
+      # its first row only if max_scroll counts the cached rows.
+      {state, []} = Tui.update({:resize, 40, 8}, state)
+      state = plant_marker(state, 0, "cached user")
+
+      state = Enum.reduce(1..20, state, fn _, state -> page_up(state) end)
+      assert state |> Tui.view() |> texts() |> hd() == "cached user 1"
     end
   end
 
