@@ -22,7 +22,7 @@ defmodule Epix.Runner do
   share the sandbox registry.
   """
 
-  alias Epix.{Abort, Event, Loop}
+  alias Epix.{Abort, Event, Loop, ProviderError}
   alias Epix.Runner.{Ctx, Hooks, Run}
 
   require Logger
@@ -199,14 +199,17 @@ defmodule Epix.Runner do
     end
   end
 
-  # Call the model, recovering from a context overflow by compacting and retrying.
-  # `transform_context` rewrites the messages sent to the model non-destructively;
-  # the persisted state.context is unchanged (apply_turn appends to the original).
-  defp call_model(state, %Run{} = run, retries) do
+  # Call the model, recovering from what a failed call allows (see
+  # `Epix.ProviderError`): a context overflow by compacting and retrying once, a
+  # transient failure by waiting and retrying up to `max_retries` times. A failed
+  # attempt leaves nothing in the context. `transform_context` rewrites the
+  # messages sent to the model non-destructively; the persisted state.context is
+  # unchanged (apply_turn appends to the original).
+  defp call_model(state, %Run{} = run, overflow_retries, attempt \\ 0) do
     messages = run.hooks.transform_context.(state.context.messages)
     send_context = %{state.context | messages: messages}
 
-    case run.model_fun.(send_context, state.config, run.ctx) do
+    case model_result(run.model_fun.(send_context, state.config, run.ctx)) do
       {:ok, turn} ->
         {:ok, turn, state}
 
@@ -214,39 +217,58 @@ defmodule Epix.Runner do
         {:cancelled, state}
 
       {:error, reason} ->
-        compacted =
-          if retries > 0 and overflow?(reason), do: compact(state, run, :overflow), else: state
-
-        if compacted != state,
-          do: call_model(compacted, run, retries - 1),
-          else: {:error, reason, state}
+        recover(state, run, reason, overflow_retries, attempt)
     end
   end
 
-  defp overflow?(:context_overflow), do: true
-  defp overflow?(reason) when is_binary(reason), do: overflow_text?(reason)
-  defp overflow?(reason), do: overflow_text?(inspect(reason))
+  # A turn the provider ended with `finish_reason: "error"` (a provider failing
+  # mid-stream, as OpenRouter reports it) is a failed call, not an answer.
+  defp model_result({:ok, %{finish_reason: :error}}), do: {:error, {:finish_reason, :error}}
+  defp model_result(result), do: result
 
-  # Require a subject word and a limit word to co-occur, to avoid misclassifying
-  # an unrelated error that merely mentions "context" or "tokens". A rate limit
-  # ("would exceed the rate limit of 30,000 input tokens per minute") reads the
-  # same way but is not an overflow: compacting for it would throw history away.
-  defp overflow_text?(text) do
-    text = String.downcase(text)
-    subject = String.contains?(text, ["context", "prompt", "token"])
-    rate_limited = String.contains?(text, ["rate limit", "rate_limit", "per minute"])
+  defp recover(state, run, reason, overflow_retries, attempt) do
+    case ProviderError.classify(reason) do
+      :overflow when overflow_retries > 0 ->
+        compacted = compact(state, run, :overflow)
 
-    limit =
-      String.contains?(text, [
-        "too long",
-        "too many",
-        "maximum",
-        "exceed",
-        "reduce the length",
-        "context_length_exceeded"
-      ])
+        if compacted != state,
+          do: call_model(compacted, run, overflow_retries - 1, attempt),
+          else: {:error, reason, state}
 
-    subject and limit and not rate_limited
+      :retryable ->
+        retry(state, run, reason, overflow_retries, attempt)
+
+      _overflow_spent_or_fatal ->
+        {:error, reason, state}
+    end
+  end
+
+  # Exponential backoff from retry_base_delay, or the provider's Retry-After. A
+  # provider asking for a longer wait than retry_max_delay is not waited for.
+  defp retry(state, %Run{ctx: ctx} = run, reason, overflow_retries, attempt) do
+    config = state.config
+
+    delay =
+      ProviderError.retry_after_ms(reason) || config.retry_base_delay * Integer.pow(2, attempt)
+
+    if attempt >= config.max_retries or delay > config.retry_max_delay do
+      {:error, reason, state}
+    else
+      ctx.emit.(
+        {:retry,
+         %{
+           attempt: attempt + 1,
+           max: config.max_retries,
+           delay_ms: delay,
+           error: ProviderError.message(reason)
+         }}
+      )
+
+      case Abort.sleep(ctx.abort, delay) do
+        :ok -> call_model(state, run, overflow_retries, attempt + 1)
+        :cancelled -> {:cancelled, state}
+      end
+    end
   end
 
   defp run_one(call, %Run{ctx: ctx} = run) do

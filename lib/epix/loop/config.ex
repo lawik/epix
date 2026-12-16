@@ -22,7 +22,10 @@ defmodule Epix.Loop.Config do
             tool_execution: :parallel,
             max_tool_concurrency: 8,
             max_follow_ups: 8,
-            max_tool_result_bytes: 50_000
+            max_tool_result_bytes: 50_000,
+            max_retries: 3,
+            retry_base_delay: 2_000,
+            retry_max_delay: 60_000
 
   @type t :: %__MODULE__{
           model: struct() | nil,
@@ -38,6 +41,9 @@ defmodule Epix.Loop.Config do
           tool_execution: :parallel | :sequential,
           max_tool_concurrency: pos_integer(),
           max_follow_ups: non_neg_integer(),
-          max_tool_result_bytes: pos_integer()
+          max_tool_result_bytes: pos_integer(),
+          max_retries: non_neg_integer(),
+          retry_base_delay: non_neg_integer(),
+          retry_max_delay: non_neg_integer()
         }
 end

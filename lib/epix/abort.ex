@@ -24,4 +24,32 @@ defmodule Epix.Abort do
   @spec cancelled?(t() | nil) :: boolean()
   def cancelled?(nil), do: false
   def cancelled?(%__MODULE__{ref: ref}), do: :atomics.get(ref, 1) == 1
+
+  @doc """
+  Sleeps `ms` milliseconds, waking early if the token is cancelled. Returns
+  `:cancelled` if it was (before or during the wait), else `:ok`.
+  """
+  @spec sleep(t() | nil, non_neg_integer()) :: :ok | :cancelled
+  def sleep(abort, ms) when is_integer(ms) and ms >= 0 do
+    deadline = System.monotonic_time(:millisecond) + ms
+    nap(abort, deadline)
+  end
+
+  @slice 50
+
+  defp nap(abort, deadline) do
+    left = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      cancelled?(abort) ->
+        :cancelled
+
+      left <= 0 ->
+        :ok
+
+      true ->
+        Process.sleep(min(left, @slice))
+        nap(abort, deadline)
+    end
+  end
 end

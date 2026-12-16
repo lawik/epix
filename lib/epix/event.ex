@@ -28,6 +28,13 @@ defmodule Epix.Event do
           | {:cancelled, %{step: non_neg_integer()}}
           | {:steering, %{count: pos_integer()}}
           | {:follow_up, %{count: pos_integer()}}
+          | {:retry,
+             %{
+               attempt: pos_integer(),
+               max: non_neg_integer(),
+               delay_ms: non_neg_integer(),
+               error: String.t()
+             }}
           | {:compaction,
              %{
                reason: :threshold | :overflow,

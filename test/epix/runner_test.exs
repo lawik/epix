@@ -161,13 +161,17 @@ defmodule Epix.RunnerTest do
       "rate_limit_error: Number of request tokens has exceeded your per-minute rate limit"
     ]
 
-    test "unrelated errors surface without compaction or retry" do
+    # With retries off: some of these are transient and retried by default (see
+    # "transient provider errors"), none is an overflow.
+    test "unrelated errors surface without compaction" do
       for reason <- @unrelated do
         {model, sent} = scripted([{:error, reason}, {:ok, done("should not be reached")}])
         {compaction, compactions} = recording_compaction()
 
         {result, final} =
-          Runner.run(big_state(), model, fn _c, _r -> "" end, compaction: compaction)
+          Runner.run(big_state(max_retries: 0), model, fn _c, _r -> "" end,
+            compaction: compaction
+          )
 
         assert result == {:error, reason}
         assert compactions.() == 0, "misclassified as overflow: #{inspect(reason)}"
@@ -200,6 +204,102 @@ defmodule Epix.RunnerTest do
       assert length(sent.()) == 1
       assert [%{role: :user} = original] = final.context.messages
       assert text(original) == String.duplicate("x", 100)
+    end
+  end
+
+  describe "transient provider errors" do
+    defp fast(opts \\ []),
+      do: init_state(Keyword.merge([retry_base_delay: 1, retry_max_delay: 1_000], opts))
+
+    test "are retried with backoff, and the run recovers" do
+      overloaded = ReqLLM.Error.API.Request.exception(status: 529, reason: "Overloaded")
+      {model, sent} = scripted([{:error, overloaded}, {:error, :timeout}, {:ok, done("ok")}])
+      {emit, events} = collector()
+
+      {result, final} = Runner.run(fast(), model, fn _c, _r -> "" end, emit: emit)
+
+      assert result == {:ok, "ok"}
+      assert length(sent.()) == 3
+      # Failed attempts leave nothing behind.
+      assert Enum.map(final.context.messages, & &1.role) == [:user, :assistant]
+
+      assert [
+               {:retry,
+                %{attempt: 1, max: 3, delay_ms: 1, error: "API request failed (529)" <> _}},
+               {:retry, %{attempt: 2, max: 3, delay_ms: 2}}
+             ] = for({:retry, _} = e <- events.(), do: e)
+    end
+
+    test "stop after max_retries and surface the last error" do
+      {model, sent} = scripted(List.duplicate({:error, "503 Service Unavailable"}, 5))
+
+      {result, _final} = Runner.run(fast(max_retries: 2), model, fn _c, _r -> "" end)
+
+      assert result == {:error, "503 Service Unavailable"}
+      assert length(sent.()) == 3
+    end
+
+    test "a fatal error is not retried" do
+      for reason <- [
+            ReqLLM.Error.API.Request.exception(status: 401, reason: "invalid api key"),
+            ReqLLM.Error.API.Request.exception(
+              status: 429,
+              reason: "You exceeded your current quota",
+              response_body: %{"error" => %{"code" => "insufficient_quota"}}
+            )
+          ] do
+        {model, sent} = scripted([{:error, reason}, {:ok, done("unreachable")}])
+        {result, _final} = Runner.run(fast(), model, fn _c, _r -> "" end)
+
+        assert result == {:error, reason}
+        assert length(sent.()) == 1
+      end
+    end
+
+    test "a turn the provider ended with finish_reason error is retried, not kept" do
+      failed = %Turn{message: assistant_msg(), text: "partial", finish_reason: :error}
+      {model, sent} = scripted([{:ok, failed}, {:ok, done("whole")}])
+
+      {result, final} = Runner.run(fast(), model, fn _c, _r -> "" end)
+
+      assert result == {:ok, "whole"}
+      assert length(sent.()) == 2
+      assert length(final.context.messages) == 2
+    end
+
+    test "the provider's Retry-After sets the wait; one past retry_max_delay is not waited for" do
+      soon =
+        ReqLLM.Error.API.Request.exception(status: 429, headers: %{"retry-after-ms" => ["5"]})
+
+      later = ReqLLM.Error.API.Request.exception(status: 429, headers: [{"Retry-After", "120"}])
+      {model, sent} = scripted([{:error, soon}, {:error, later}, {:ok, done("unreachable")}])
+      {emit, events} = collector()
+
+      {result, _final} = Runner.run(fast(), model, fn _c, _r -> "" end, emit: emit)
+
+      assert result == {:error, later}
+      assert length(sent.()) == 2
+      assert [{:retry, %{delay_ms: 5}}] = for({:retry, _} = e <- events.(), do: e)
+    end
+
+    test "a cancel during the wait ends the run as cancelled" do
+      abort = Epix.Abort.new()
+      {model, sent} = scripted([{:error, :timeout}, {:ok, done("unreachable")}])
+
+      emit = fn
+        {:retry, _} -> Epix.Abort.cancel(abort)
+        _ -> :ok
+      end
+
+      state = init_state(retry_base_delay: 30_000, retry_max_delay: 60_000)
+      tool = fn _c, _r -> "" end
+      run = fn -> Runner.run(state, model, tool, abort: abort, emit: emit) end
+
+      {elapsed, {result, _final}} = :timer.tc(run, :millisecond)
+
+      assert result == {:error, :cancelled}
+      assert length(sent.()) == 1
+      assert elapsed < 5_000
     end
   end
 

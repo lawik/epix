@@ -62,6 +62,9 @@
     "pcall",
     "pathspec",
     "pathspecs",
-    "tostring"
+    "tostring",
+    "throttl",
+    "econnreset",
+    "ehostunreach"
   ]
 }

@@ -128,6 +128,10 @@ defmodule Epix.Chat.Projection do
     add_log(state, "⇆ compaction (#{reason}): #{before} → #{after_tokens} tok")
   end
 
+  def apply_event(state, {:retry, %{attempt: attempt, max: max, delay_ms: ms, error: error}}) do
+    add_log(state, "↻ retry #{attempt}/#{max} in #{Float.round(ms / 1000, 1)}s: #{error}")
+  end
+
   def apply_event(state, {:cancelled, %{step: step}}) do
     add_log(state, "✗ cancelled at step #{step}")
   end
