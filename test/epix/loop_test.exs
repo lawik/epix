@@ -152,8 +152,12 @@ defmodule Epix.LoopTest do
       assert {:halt, {:ok, "still working"}, ^state} = Loop.next(state)
       assert state.stop_reason == :max_steps
       assert state.pending_calls == [call]
-      # The assistant turn is kept in the context even though its calls never ran.
-      assert List.last(state.context.messages) == turn.message
+      # The assistant turn is kept, and its unrun call is answered: providers reject
+      # a later request if a tool call has no result.
+      assert [assistant, answer] = Enum.take(state.context.messages, -2)
+      assert assistant == turn.message
+      assert %{role: :tool, tool_call_id: "c1"} = answer
+      assert part_text(answer) =~ "not run"
     end
   end
 
