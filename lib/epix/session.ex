@@ -41,7 +41,8 @@ defmodule Epix.Session do
   }
 
   alias Epix.Loop.Config
-  alias Epix.Lua.{Api, FsApi, GitApi, Sandbox}
+  alias Epix.Lua.{Api, FsApi, GitApi, McpApi, Sandbox}
+  alias Epix.Mcp.Client, as: McpClient
   alias Epix.Runner.Ctx
   alias ReqLLM.Context
 
@@ -92,6 +93,11 @@ defmodule Epix.Session do
   `:max_tokens`, `:max_tool_result_bytes` (a longer tool result reaches the model
   clipped to its head and tail, default 50_000),
   `:receive_timeout` (per-request HTTP timeout, ms, default 60_000), `:verbose`,
+  `:mcp` (MCP servers whose tools the model calls from Lua as
+  `mcp.<server>.<tool>(args)`: a list or map of `{name, server}`, with `server`
+  an `Epix.Mcp.Client` transport such as `{:stdio, "npx", ["-y", "pkg"]}` or
+  `{:http, url, headers: [...]}`, which the session starts and stops, or the pid
+  or name of a client the host runs; needs the session's own sandbox),
   `:system_prompt`, `:api_docs` (`:full`, the default, puts every Lua table's
   docs in the system prompt; `:index` only a line per table, the model reading
   the rest with `api("name")`), `:name`.
@@ -192,6 +198,7 @@ defmodule Epix.Session do
   @impl true
   def init(opts) do
     id = opts[:id] || generate_id()
+    opts = with_mcp(opts)
     # A sandbox passed in belongs to the caller; one started here is ours to stop.
     owns_sandbox = opts[:sandbox] == nil
     sandbox = opts[:sandbox] || start_sandbox!(opts)
@@ -259,6 +266,28 @@ defmodule Epix.Session do
     Process.unlink(pid)
     Process.exit(pid, :shutdown)
   end
+
+  # MCP servers become the `mcp` Lua table (`Epix.Lua.McpApi`). A transport is
+  # started here, as a client linked to the session, which it stops with; a pid
+  # or name is a client the host runs.
+  defp with_mcp(opts) do
+    case opts[:mcp] do
+      servers when servers in [nil, [], %{}] ->
+        opts
+
+      servers ->
+        clients = for {name, spec} <- servers, do: {to_string(name), mcp_client(spec)}
+        api = {McpApi, %{servers: clients}}
+        Keyword.put(opts, :apis, Api.normalize(opts[:apis]) ++ [api])
+    end
+  end
+
+  defp mcp_client(transport) when is_tuple(transport) and elem(transport, 0) in [:stdio, :http] do
+    {:ok, client} = McpClient.start_link(transport: transport)
+    client
+  end
+
+  defp mcp_client(client), do: client
 
   # Both `git` and `fs` are backed by the `git` executable, so each is enabled only
   # when it is configured *and* git is on PATH. A grant on a host without `git` is
