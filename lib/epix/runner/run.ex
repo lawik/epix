@@ -7,13 +7,14 @@ defmodule Epix.Runner.Run do
   alias Epix.Runner.{Ctx, Hooks}
 
   @enforce_keys [:model_fun, :tool_fun, :ctx, :hooks]
-  defstruct [:model_fun, :tool_fun, :ctx, :hooks, verbose: false]
+  defstruct [:model_fun, :tool_fun, :ctx, :hooks, verbose: false, meta: %{}]
 
   @type t :: %__MODULE__{
           model_fun: fun(),
           tool_fun: fun(),
           ctx: Ctx.t(),
           hooks: Hooks.t(),
-          verbose: boolean()
+          verbose: boolean(),
+          meta: map()
         }
 end

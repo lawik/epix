@@ -22,7 +22,7 @@ defmodule Epix.Runner do
   share the sandbox registry.
   """
 
-  alias Epix.{Abort, Event, Loop, ProviderError}
+  alias Epix.{Abort, Event, Loop, ProviderError, Telemetry}
   alias Epix.Runner.{Ctx, Hooks, Run}
 
   require Logger
@@ -38,10 +38,11 @@ defmodule Epix.Runner do
   Runs the loop to termination. Returns `{result, final_state}`.
 
   Options: `:emit` (`Epix.Event.emit`, default no-op), `:abort` (`Epix.Abort.t`,
-  default a fresh token), `:verbose` (log, default false), and any
+  default a fresh token), `:verbose` (log, default false), `:telemetry_metadata`
+  (a map merged into every `Epix.Telemetry` event of the run), and any
   `Epix.Runner.Hooks` field (`:steering`, `:follow_up`, `:compaction`,
   `:transform_context`, `:before_tool_call`, `:after_tool_call`,
-  `:prepare_next_turn`).
+  `:prepare_next_turn`, `:finish_turn`).
   """
   @spec run(Loop.State.t(), model_fun(), tool_fun(), keyword()) ::
           {Loop.result(), Loop.State.t()}
@@ -54,10 +55,15 @@ defmodule Epix.Runner do
         abort: Keyword.get(opts, :abort) || Abort.new()
       },
       hooks: Hooks.from_opts(opts),
-      verbose: Keyword.get(opts, :verbose, false)
+      verbose: Keyword.get(opts, :verbose, false),
+      meta: Keyword.get(opts, :telemetry_metadata) || %{}
     }
 
-    drive(state, run)
+    Telemetry.span([:epix, :run], Map.put(run.meta, :step, state.step), fn ->
+      {result, final} = drive(state, run)
+      stop = %{outcome: elem(result, 0), stop_reason: final.stop_reason, steps: final.step}
+      {{result, final}, %{}, stop}
+    end)
   end
 
   defp drive(state, %Run{ctx: ctx} = run) do
@@ -69,6 +75,9 @@ defmodule Epix.Runner do
       step(Loop.next(state), run)
     end
   end
+
+  # A run finish_turn ended leaves steering and follow-ups for later.
+  defp step({:halt, result, %{stop_reason: :finish_turn} = state}, %Run{}), do: {result, state}
 
   # A normally-completed run is resumed by steering that arrived during its final
   # model call (accepted, so it must not be dropped), then by follow-up messages,
@@ -101,7 +110,7 @@ defmodule Epix.Runner do
         )
 
         ctx.emit.({:assistant, summarize(turn)})
-        drive(Loop.apply_turn(state, turn), run)
+        state |> Loop.apply_turn(turn) |> finish_turn(run) |> drive(run)
 
       {:cancelled, state} ->
         halt_cancelled(state, ctx.emit)
@@ -114,21 +123,59 @@ defmodule Epix.Runner do
 
   defp step({:run_tools, calls, state}, %Run{} = run) do
     run.ctx.emit.({:status, :running_tools})
-    results = run_tools(calls, run, state.config)
-    # prepare_next_turn can swap the model/context between turns.
-    state = state |> Loop.apply_tool_results(results) |> run.hooks.prepare_next_turn.()
+    results = run_tools(calls, run, state)
+
+    state =
+      state
+      |> Loop.apply_tool_results(results)
+      |> finish_turn(run)
+      # prepare_next_turn can swap the model/context between turns.
+      |> prepare_next_turn(run)
+
     drive(state, run)
   end
 
-  defp run_tools(calls, %Run{} = run, %{tool_execution: :sequential}) do
-    Enum.map(calls, &run_one(&1, run))
+  defp prepare_next_turn(%Loop.State{phase: :done} = state, _run), do: state
+  defp prepare_next_turn(state, run), do: run.hooks.prepare_next_turn.(state)
+
+  # The finish_turn hook decides after a turn that completed: an answer (the run
+  # would end), or tool calls with their results in (it would go on). Turns the
+  # loop itself ends (max_steps, a terminal tool) are not offered.
+  defp finish_turn(%Loop.State{phase: :done, stop_reason: reason} = state, _run)
+       when reason in [:max_steps, :terminal_tool],
+       do: state
+
+  defp finish_turn(%Loop.State{phase: phase} = state, %Run{} = run)
+       when phase in [:done, :model] do
+    case run.hooks.finish_turn.(state) do
+      :end ->
+        %{state | phase: :done, stop_reason: :finish_turn}
+
+      {:end, text} ->
+        %{state | phase: :done, stop_reason: :finish_turn, result: text}
+
+      {:inject, [_ | _] = contents} when phase == :model ->
+        Loop.inject_user(state, contents)
+
+      {:inject, [_ | _] = contents} when state.follow_ups < state.config.max_follow_ups ->
+        Loop.inject_user(%{state | follow_ups: state.follow_ups + 1}, contents)
+
+      _continue ->
+        state
+    end
+  end
+
+  defp finish_turn(state, _run), do: state
+
+  defp run_tools(calls, %Run{} = run, %{config: %{tool_execution: :sequential}} = state) do
+    Enum.map(calls, &run_one(&1, run, state.step))
   end
 
   # Parallel by default (like Pi); results stay in assistant source order via
   # `ordered: true`. The Session opts into :sequential for its shared Lua sandbox.
-  defp run_tools(calls, %Run{} = run, config) do
+  defp run_tools(calls, %Run{} = run, %{config: config} = state) do
     calls
-    |> Task.async_stream(&run_one(&1, run),
+    |> Task.async_stream(&run_one(&1, run, state.step),
       ordered: true,
       max_concurrency: config.max_tool_concurrency,
       timeout: :infinity
@@ -183,20 +230,31 @@ defmodule Epix.Runner do
     end
   end
 
-  defp compact(state, %Run{ctx: ctx, hooks: hooks}, reason) do
+  defp compact(state, %Run{ctx: ctx, hooks: hooks} = run, reason) do
     before = Loop.estimate_tokens(state.context.messages)
+    meta = Map.merge(run.meta, %{step: state.step, reason: reason})
 
     with {:ok, messages} <- hooks.compaction.(state.context.messages),
          after_tokens = Loop.estimate_tokens(messages),
-         true <- after_tokens < before do
+         {true, _} <- {after_tokens < before, after_tokens} do
       ctx.emit.({:compaction, %{reason: reason, before: before, after: after_tokens}})
+      compaction_event(before, after_tokens, Map.put(meta, :outcome, :ok))
       Loop.replace_context(state, messages)
     else
       # Compaction failed or did not shrink the context: keep the original so a
       # genuine overflow surfaces instead of looping or growing.
-      _ -> state
+      {false, after_tokens} ->
+        compaction_event(before, after_tokens, Map.put(meta, :outcome, :no_gain))
+        state
+
+      _error ->
+        compaction_event(before, before, Map.put(meta, :outcome, :error))
+        state
     end
   end
+
+  defp compaction_event(before, after_tokens, meta),
+    do: Telemetry.event([:epix, :compaction], %{before: before, after: after_tokens}, meta)
 
   # Call the model, recovering from what a failed call allows (see
   # `Epix.ProviderError`): a context overflow by compacting and retrying once, a
@@ -208,7 +266,7 @@ defmodule Epix.Runner do
     messages = run.hooks.transform_context.(state.context.messages)
     send_context = %{state.context | messages: messages}
 
-    case model_result(run.model_fun.(send_context, state.config, run.ctx)) do
+    case request(send_context, state, run, attempt) do
       {:ok, turn} ->
         {:ok, turn, state}
 
@@ -219,6 +277,30 @@ defmodule Epix.Runner do
         recover(state, run, reason, overflow_retries, attempt)
     end
   end
+
+  # One model request, as a [:epix, :model] telemetry span.
+  defp request(send_context, state, %Run{} = run, attempt) do
+    meta = Map.merge(run.meta, %{step: state.step, attempt: attempt + 1})
+
+    Telemetry.span([:epix, :model], meta, fn ->
+      result = model_result(run.model_fun.(send_context, state.config, run.ctx))
+      {result, usage_measurements(result), request_outcome(result)}
+    end)
+  end
+
+  defp usage_measurements({:ok, %{usage: %{} = usage}}) do
+    for {key, value} <- usage,
+        key in [:input_tokens, :output_tokens],
+        is_integer(value),
+        into: %{},
+        do: {key, value}
+  end
+
+  defp usage_measurements(_result), do: %{}
+
+  defp request_outcome({:ok, turn}), do: %{outcome: :ok, finish_reason: turn.finish_reason}
+  defp request_outcome({:error, :cancelled}), do: %{outcome: :cancelled}
+  defp request_outcome({:error, _reason}), do: %{outcome: :error}
 
   # A turn the provider ended with `finish_reason: "error"` (a provider failing
   # mid-stream, as OpenRouter reports it) is a failed call, not an answer.
@@ -263,6 +345,12 @@ defmodule Epix.Runner do
          }}
       )
 
+      Telemetry.event(
+        [:epix, :retry],
+        %{delay_ms: delay},
+        Map.merge(run.meta, %{step: state.step, attempt: attempt + 1, max: config.max_retries})
+      )
+
       case Abort.sleep(ctx.abort, delay) do
         :ok -> call_model(state, run, overflow_retries, attempt + 1)
         :cancelled -> {:cancelled, state}
@@ -270,12 +358,22 @@ defmodule Epix.Runner do
     end
   end
 
-  defp run_one(call, %Run{ctx: ctx} = run) do
-    log(run.verbose, "tool #{call.function.name} #{call.function.arguments}")
-    ctx.emit.({:tool_start, %{name: call.function.name}})
-    {ran, body} = execute_tool(call, run)
+  defp run_one(call, %Run{ctx: ctx} = run, step) do
+    name = call.function.name
+    log(run.verbose, "tool #{name} #{call.function.arguments}")
+    ctx.emit.({:tool_start, %{name: name, id: call.id}})
+    started = System.monotonic_time(:millisecond)
+    meta = Map.merge(run.meta, %{step: step, tool: name, call_id: call.id})
+
+    {ran, body} =
+      Telemetry.span([:epix, :tool], meta, fn ->
+        {ran, body} = execute_tool(call, run)
+        {{ran, body}, %{}, %{ran: ran}}
+      end)
+
+    ms = System.monotonic_time(:millisecond) - started
     log(run.verbose, "  -> #{truncate(body)}")
-    ctx.emit.({:tool_result, %{name: call.function.name, body: body}})
+    ctx.emit.({:tool_result, %{name: name, id: call.id, body: body, ms: ms, ran: ran}})
     %{id: call.id, body: body, ran: ran}
   end
 

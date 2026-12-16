@@ -8,6 +8,20 @@ defmodule Epix.Runner.Hooks do
   overflow; `transform_context` rewrites the messages sent to the model
   non-destructively; `before_tool_call`/`after_tool_call` gate and post-process
   each tool; `prepare_next_turn` can swap model/context between turns.
+
+  `finish_turn` sees the state after each completed turn (an answer, or a round
+  of tool calls with their results) and decides what happens next:
+
+    * `:continue` - the default: carry on as the loop would;
+    * `:end` - end the run now, with the turn's text as the result. Steering and
+      follow-up messages are left for later;
+    * `{:end, text}` - the same, with `text` as the result;
+    * `{:inject, [message]}` - append user messages and call the model again,
+      even after an answer. After an answer this counts toward `max_follow_ups`.
+
+  It is the general form of `Epix.Loop.Config`'s `terminal_tools`, for a host
+  that decides from the state: stop once a check passes, or send the model back
+  when its answer is not acceptable yet.
   """
 
   @type messages :: [ReqLLM.Message.t()]
@@ -18,7 +32,12 @@ defmodule Epix.Runner.Hooks do
           transform_context: (messages() -> messages()),
           before_tool_call: (ReqLLM.ToolCall.t() -> :ok | {:block, String.t()}),
           after_tool_call: (ReqLLM.ToolCall.t(), String.t() -> String.t()),
-          prepare_next_turn: (Epix.Loop.State.t() -> Epix.Loop.State.t())
+          prepare_next_turn: (Epix.Loop.State.t() -> Epix.Loop.State.t()),
+          finish_turn: (Epix.Loop.State.t() ->
+                          :continue
+                          | :end
+                          | {:end, String.t() | nil}
+                          | {:inject, [String.t() | list()]})
         }
 
   defstruct steering: &__MODULE__.no_messages/0,
@@ -27,9 +46,10 @@ defmodule Epix.Runner.Hooks do
             transform_context: &Function.identity/1,
             before_tool_call: &__MODULE__.allow/1,
             after_tool_call: &__MODULE__.keep/2,
-            prepare_next_turn: &Function.identity/1
+            prepare_next_turn: &Function.identity/1,
+            finish_turn: &__MODULE__.continue/1
 
-  @keys ~w(steering follow_up compaction transform_context before_tool_call after_tool_call prepare_next_turn)a
+  @keys ~w(steering follow_up compaction transform_context before_tool_call after_tool_call prepare_next_turn finish_turn)a
 
   @doc "Builds hooks from run options, falling back to the struct defaults."
   @spec from_opts(keyword()) :: t()
@@ -52,4 +72,8 @@ defmodule Epix.Runner.Hooks do
   @doc false
   @spec keep(ReqLLM.ToolCall.t(), String.t()) :: String.t()
   def keep(_call, body), do: body
+
+  @doc false
+  @spec continue(Epix.Loop.State.t()) :: :continue
+  def continue(_state), do: :continue
 end

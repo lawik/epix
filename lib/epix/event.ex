@@ -19,8 +19,15 @@ defmodule Epix.Event do
              %{finish_reason: atom() | nil, ms: non_neg_integer(), tokens: non_neg_integer()}}
           | {:assistant,
              %{text: String.t() | nil, tool_calls: [%{name: String.t(), args: String.t()}]}}
-          | {:tool_start, %{name: String.t()}}
-          | {:tool_result, %{name: String.t(), body: String.t()}}
+          | {:tool_start, %{name: String.t(), id: String.t()}}
+          | {:tool_result,
+             %{
+               name: String.t(),
+               id: String.t(),
+               body: String.t(),
+               ms: non_neg_integer(),
+               ran: boolean()
+             }}
           | {:lua_call, %{tool: String.t(), code: String.t()}}
           | {:lua_result,
              %{tool: String.t(), code: String.t(), result: String.t(), ok: boolean()}}

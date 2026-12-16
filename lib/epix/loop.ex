@@ -84,12 +84,16 @@ defmodule Epix.Loop do
             stop_reason: :length
         }
 
+      # The turn's text is kept as the result for a run that ends after its tools
+      # (a terminal tool that did not run, a finish_turn hook); the next turn
+      # replaces it.
       true ->
         %{
           state
           | context: context,
             phase: :tools,
             pending_calls: turn.tool_calls,
+            result: turn.text,
             stop_reason: turn.finish_reason
         }
     end

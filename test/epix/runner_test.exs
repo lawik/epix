@@ -229,6 +229,93 @@ defmodule Epix.RunnerTest do
     end
   end
 
+  describe "finish_turn" do
+    defp counting_model(replies) do
+      {:ok, agent} = Agent.start_link(fn -> {replies, 0} end)
+
+      model = fn _c, _cfg, _r ->
+        Agent.get_and_update(agent, fn
+          {[reply | rest], n} -> {reply, {rest, n + 1}}
+          {[], n} -> {{:ok, done("later")}, {[], n + 1}}
+        end)
+      end
+
+      {model, fn -> Agent.get(agent, &elem(&1, 1)) end}
+    end
+
+    defp tool_turn(text) do
+      call = tool_call("c1", "t")
+      %{calling([call]) | text: text}
+    end
+
+    test ":end after a tool round ends the run with that turn's text" do
+      {model, calls} = counting_model([{:ok, tool_turn("checked it")}])
+      finish = fn _state -> :end end
+
+      {result, final} =
+        Runner.run(init_state(), model, fn _c, _r -> "ok" end, finish_turn: finish)
+
+      assert result == {:ok, "checked it"}
+      assert final.stop_reason == :finish_turn
+      assert calls.() == 1
+    end
+
+    test "{:end, text} sets the result, and steering and follow-ups wait" do
+      {model, calls} = counting_model([{:ok, done("answer")}])
+      follow_up = fn -> flunk("follow-ups wait for the next run") end
+      steering = fn -> [] end
+
+      {result, _final} =
+        Runner.run(init_state(), model, fn _c, _r -> "" end,
+          finish_turn: fn _state -> {:end, "verdict"} end,
+          follow_up: follow_up,
+          steering: steering
+        )
+
+      assert result == {:ok, "verdict"}
+      assert calls.() == 1
+    end
+
+    test "{:inject, messages} after an answer sends the model back, bounded by max_follow_ups" do
+      {model, calls} = counting_model([])
+      always = fn _state -> {:inject, ["not good enough"]} end
+
+      {result, final} =
+        Runner.run(init_state(max_follow_ups: 2), model, fn _c, _r -> "" end, finish_turn: always)
+
+      assert result == {:ok, "later"}
+      assert calls.() == 3
+      assert final.follow_ups == 2
+    end
+
+    test "is not asked about turns the loop ends itself" do
+      {model, _calls} = counting_model([{:ok, tool_turn(nil)}])
+      finish = fn _state -> flunk("max_steps ends this run") end
+
+      {result, final} =
+        Runner.run(init_state(max_steps: 0), model, fn _c, _r -> "" end, finish_turn: finish)
+
+      assert {:ok, nil} = result
+      assert final.stop_reason == :max_steps
+    end
+  end
+
+  describe "tool events" do
+    test "carry the call id, and on result the duration and whether it ran" do
+      {model, _sent} = scripted([{:ok, calling([tool_call("c9", "t")])}])
+      {emit, events} = collector()
+
+      Runner.run(init_state(), model, fn _c, _r -> "body" end, emit: emit)
+
+      assert {:tool_start, %{name: "t", id: "c9"}} in events.()
+
+      assert [{:tool_result, %{name: "t", id: "c9", body: "body", ran: true, ms: ms}}] =
+               for({:tool_result, _} = e <- events.(), do: e)
+
+      assert is_integer(ms)
+    end
+  end
+
   describe "transient provider errors" do
     defp fast(opts \\ []),
       do: init_state(Keyword.merge([retry_base_delay: 1, retry_max_delay: 1_000], opts))

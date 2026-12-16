@@ -458,7 +458,8 @@ defmodule Epix.Session do
       verbose: state.verbose,
       abort: abort,
       steering: fn -> Agent.get_and_update(steer, &{&1, []}) end,
-      compaction: Keyword.get(opts, :compaction, compaction_fun(model_fun, config, abort))
+      compaction: Keyword.get(opts, :compaction, compaction_fun(model_fun, config, abort)),
+      telemetry_metadata: Map.merge(%{session_id: state.id}, opts[:telemetry_metadata] || %{})
     ] ++
       Keyword.take(opts, [
         :emit,
@@ -466,7 +467,8 @@ defmodule Epix.Session do
         :transform_context,
         :before_tool_call,
         :after_tool_call,
-        :prepare_next_turn
+        :prepare_next_turn,
+        :finish_turn
       ])
   end
 

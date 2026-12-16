@@ -87,6 +87,7 @@ defmodule Epix.MixProject do
       {:nstandard, "~> 0.5", runtime: false},
       {:req_llm, "~> 1.29"},
       {:req, "~> 0.7"},
+      {:telemetry, "~> 1.3"},
       # Bench-only for now: ONNX prompt-injection classifier (Ortex) + its
       # tokenizer, exercised by bench/onnx_eval.exs. Promote to a runtime dep
       # only if it earns a place as a detector stage.

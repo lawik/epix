@@ -16,7 +16,7 @@ defmodule Epix.Lua.Sandbox do
 
   use GenServer
 
-  alias Epix.Abort
+  alias Epix.{Abort, Telemetry}
   alias Epix.Lua.{Api, FsApi, GitApi, Runtime}
 
   @type tool :: %{description: String.t(), params: [String.t()], code: String.t()}
@@ -127,9 +127,14 @@ defmodule Epix.Lua.Sandbox do
   # exit reason, so a run that finishes as it is being stopped still counts. Not
   # linked: a run that exits abnormally is reported, and does not take the
   # sandbox down.
-  defp contained(fun, timeout, abort) do
-    {pid, ref} = spawn_monitor(fn -> exit({:epix_result, fun.()}) end)
-    await(pid, ref, System.monotonic_time(:millisecond) + timeout, timeout, abort)
+  # Each run is an [:epix, :lua] telemetry span.
+  defp contained(kind, fun, timeout, abort) do
+    Telemetry.span([:epix, :lua], %{kind: kind}, fn ->
+      {pid, ref} = spawn_monitor(fn -> exit({:epix_result, fun.()}) end)
+      deadline = System.monotonic_time(:millisecond) + timeout
+      {outcome, result} = await(pid, ref, deadline, timeout, abort)
+      {result, %{}, %{outcome: outcome}}
+    end)
   end
 
   defp await(pid, ref, deadline, timeout, abort) do
@@ -151,10 +156,13 @@ defmodule Epix.Lua.Sandbox do
     Process.exit(pid, :kill)
 
     receive do
-      {:DOWN, ^ref, :process, ^pid, {:epix_result, result}} -> result
-      {:DOWN, ^ref, :process, ^pid, _killed} -> {:error, stopped(why)}
+      {:DOWN, ^ref, :process, ^pid, {:epix_result, _} = finished} -> outcome(finished)
+      {:DOWN, ^ref, :process, ^pid, _killed} -> {stop_kind(why), {:error, stopped(why)}}
     end
   end
+
+  defp stop_kind(:cancelled), do: :cancelled
+  defp stop_kind({:timeout, _ms}), do: :timeout
 
   @not_saved "Its fs changes were not saved; kv and git writes it made before the stop stand."
 
@@ -163,8 +171,10 @@ defmodule Epix.Lua.Sandbox do
   defp stopped({:timeout, ms}),
     do: "Lua run timed out after #{ms} ms and was stopped. " <> @not_saved
 
-  defp outcome({:epix_result, result}), do: result
-  defp outcome(_reason), do: {:error, "Lua evaluation failed: the run exited unexpectedly"}
+  defp outcome({:epix_result, {status, _} = result}), do: {status, result}
+
+  defp outcome(_reason),
+    do: {:exited, {:error, "Lua evaluation failed: the run exited unexpectedly"}}
 
   # --- server ---
 
@@ -190,7 +200,7 @@ defmodule Epix.Lua.Sandbox do
   @impl true
   def handle_call({:run, {:eval, code}, timeout, abort}, _from, state) do
     ctx = lua_ctx(state)
-    {:reply, contained(fn -> Runtime.eval(code, ctx) end, timeout, abort), state}
+    {:reply, contained(:eval, fn -> Runtime.eval(code, ctx) end, timeout, abort), state}
   end
 
   def handle_call({:define_tool, name, description, params, code}, _from, state) do
@@ -210,7 +220,7 @@ defmodule Epix.Lua.Sandbox do
       {:ok, %{params: params, code: code}} ->
         {args, ctx} = {normalize_args(args), lua_ctx(state)}
         run = fn -> Runtime.run_tool(params, code, args, ctx) end
-        {:reply, contained(run, timeout, abort), state}
+        {:reply, contained(:run_tool, run, timeout, abort), state}
 
       :error ->
         {:reply,
