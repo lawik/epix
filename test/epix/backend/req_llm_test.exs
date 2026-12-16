@@ -6,6 +6,8 @@ defmodule Epix.Backend.ReqLLMTest do
   """
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
+
   alias Epix.{Abort, Session}
   alias Epix.Backend.ReqLLM, as: Backend
   alias Epix.Loop.{Config, Turn}
@@ -180,6 +182,36 @@ defmodule Epix.Backend.ReqLLMTest do
       assert "lua_eval" in names
     end
 
+    # A raw newline inside a JSON string: what a model writing Lua emits most
+    # often, and what req_llm's strict decoder drops.
+    test "repairs tool-call arguments that are almost JSON, in the turn and its message" do
+      args = "{\"code\":\"local x = 19\nreturn x + 23\"}"
+      base_url = start_server([tool_stream("call_1", "lua_eval", args)])
+      config = config(base_url, tools: Epix.Tools.specs())
+
+      {result, _log} = with_log(fn -> Backend.call(context("add"), config, ctx()) end)
+      assert {:ok, %Turn{tool_calls: [call], message: message}} = result
+
+      assert Jason.decode!(call.function.arguments) == %{"code" => "local x = 19\nreturn x + 23"}
+      assert [history_call] = message.tool_calls
+      assert history_call.function.arguments == call.function.arguments
+    end
+
+    test "arguments past repair reach the tool as the model sent them" do
+      args = ~s<{"code": "print("a", "b")"}>
+      base_url = start_server([tool_stream("call_1", "lua_eval", args)])
+      config = config(base_url, tools: Epix.Tools.specs())
+
+      {result, _log} = with_log(fn -> Backend.call(context("x"), config, ctx()) end)
+      assert {:ok, %Turn{tool_calls: [call]}} = result
+      assert call.function.arguments == args
+
+      assert {:error, "the arguments are not valid JSON (" <> rest} =
+               Session.parse_args(call.function.arguments)
+
+      assert rest =~ ~s<Received: {"code": "print("a", "b")"}>
+    end
+
     test "sends the configured sampling options" do
       base_url = start_server([text_stream(["ok"])])
       config = config(base_url, temperature: 0.25, max_tokens: 64)
@@ -207,6 +239,31 @@ defmodule Epix.Backend.ReqLLMTest do
   end
 
   describe "through a session" do
+    test "Lua sent as almost-JSON still runs" do
+      broken = "{\"code\":\"local x = 19\n\treturn x + 23\"}"
+
+      base_url =
+        start_server([tool_stream("call_1", "lua_eval", broken), text_stream(["42."])])
+
+      {:ok, session} =
+        Session.start_link(
+          model: Epix.Model.model("openai:test-model", base_url),
+          api_key: "test-key"
+        )
+
+      {result, _log} = with_log(fn -> Session.run(session, "What is 19 + 23?") end)
+      assert result == {:ok, "42."}
+
+      assert_received {:request, _line, _first}
+      assert_received {:request, _line, second}
+
+      assert [%{"tool_calls" => [%{"function" => %{"arguments" => sent}}]}] =
+               Enum.filter(second["messages"], &(&1["role"] == "assistant"))
+
+      assert Jason.decode!(sent) == %{"code" => "local x = 19\n\treturn x + 23"}
+      assert Enum.find(second["messages"], &(&1["role"] == "tool"))["content"] == "42"
+    end
+
     test "a tool-using run goes model -> Lua sandbox -> model over real HTTP" do
       base_url =
         start_server([

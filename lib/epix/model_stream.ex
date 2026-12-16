@@ -13,11 +13,22 @@ defmodule Epix.ModelStream do
   The request is injected (`(-> {:ok, %ReqLLM.StreamResponse{}} | {:error, _})`),
   so this is testable without a provider: pass a function returning a hand-built
   `%ReqLLM.StreamResponse{}`.
+
+  When a streamed tool call's arguments are not valid JSON, req_llm drops their
+  text and keeps the call marked `{:args_lost, :json_decode_error}`. The stream
+  tap keeps each call's raw argument text, so such a call gets it back: repaired
+  (`Epix.JsonRepair`) when that works, in the turn and its assistant message
+  alike, or as received in the turn only, so the tool reports what was wrong
+  with what the model sent.
   """
 
-  alias Epix.Abort
+  alias Epix.{Abort, JsonRepair}
   alias Epix.Loop.Turn
-  alias ReqLLM.{Response, StreamResponse}
+  alias ReqLLM.{Response, StreamResponse, ToolCall}
+
+  # Raw tool-call argument text per stream index, kept by the tap in the process
+  # that enumerates the stream (to_response's caller).
+  @raw_args {__MODULE__, :raw_args}
 
   @worker_timeout 30_000
   @poll_interval 50
@@ -43,6 +54,8 @@ defmodule Epix.ModelStream do
   def consume({:error, reason}, _rctx), do: {:error, reason}
 
   def consume({:ok, %StreamResponse{} = stream_response}, rctx) do
+    Process.put(@raw_args, %{})
+
     tapped =
       Stream.each(stream_response.stream, fn chunk ->
         if Abort.cancelled?(rctx.abort) do
@@ -50,13 +63,17 @@ defmodule Epix.ModelStream do
           throw(:epix_cancelled)
         end
 
+        record_args(chunk)
         emit_chunk(chunk, rctx.emit)
       end)
 
     result =
       case StreamResponse.to_response(%{stream_response | stream: tapped}) do
-        {:ok, %Response{} = resp} -> {:ok, normalize(resp)}
-        {:error, reason} -> {:error, reason}
+        {:ok, %Response{} = resp} ->
+          {:ok, resp |> normalize() |> restore_lost_args(Process.get(@raw_args, %{}))}
+
+        {:error, reason} ->
+          {:error, reason}
       end
 
     # Backstop that does not depend on the throw tunneling through to_response.
@@ -88,6 +105,67 @@ defmodule Epix.ModelStream do
     do: emit.({:reasoning_delta, text})
 
   def emit_chunk(_chunk, _emit), do: :ok
+
+  # The same raw text req_llm assembles: the opening chunk's raw_arguments, then
+  # each tool_call_args fragment for its index.
+  defp record_args(%{type: :tool_call, metadata: %{} = metadata}) do
+    index = Map.get(metadata, :index, 0)
+    seed = Map.get(metadata, :raw_arguments)
+    entry = %{id: Map.get(metadata, :id), text: if(is_binary(seed), do: [seed], else: [])}
+    Process.put(@raw_args, Map.put(Process.get(@raw_args, %{}), index, entry))
+  end
+
+  defp record_args(%{type: :meta, metadata: %{tool_call_args: %{fragment: fragment} = args}})
+       when is_binary(fragment) do
+    index = Map.get(args, :index, 0)
+
+    Process.put(
+      @raw_args,
+      Map.update(Process.get(@raw_args, %{}), index, %{id: nil, text: [fragment]}, fn entry ->
+        %{entry | text: [entry.text, fragment]}
+      end)
+    )
+  end
+
+  defp record_args(_chunk), do: :ok
+
+  defp restore_lost_args(%Turn{tool_calls: calls} = turn, raw) do
+    by_id = for {_index, %{id: id, text: text}} <- raw, id != nil, into: %{}, do: {id, text}
+
+    Enum.reduce(calls, turn, fn call, turn ->
+      with {:args_lost, :json_decode_error} <- ToolCall.metadata(call)[:error],
+           {:ok, text} <- Map.fetch(by_id, call.id) do
+        put_args(turn, call.id, IO.iodata_to_binary(text))
+      else
+        _ -> turn
+      end
+    end)
+  end
+
+  # Repaired arguments are valid JSON, so they replace the call's arguments in the
+  # history too. Unrepairable ones go only to the call the tool runs, which then
+  # tells the model what it sent; the history keeps req_llm's placeholder.
+  defp put_args(turn, id, text) do
+    case JsonRepair.decode(text) do
+      {:ok, args, :repaired} ->
+        json = Jason.encode!(args)
+        message_calls = Enum.map(turn.message.tool_calls || [], &set_args(&1, id, json))
+
+        %{
+          turn
+          | tool_calls: Enum.map(turn.tool_calls, &set_args(&1, id, json)),
+            message: %{turn.message | tool_calls: message_calls}
+        }
+
+      _ ->
+        %{turn | tool_calls: Enum.map(turn.tool_calls, &set_args(&1, id, text))}
+    end
+  end
+
+  defp set_args(%ToolCall{id: id, function: function} = call, id, json),
+    do: %{call | function: %{function | arguments: json}}
+
+  defp set_args(call, _id, _json), do: call
 
   defp blank_to_nil(nil), do: nil
   defp blank_to_nil(""), do: nil

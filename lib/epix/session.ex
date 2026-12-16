@@ -535,25 +535,34 @@ defmodule Epix.Session do
 
   @doc false
   # Tool arguments arrive as a JSON string (a backend may hand over a map). No
-  # arguments is an empty object; anything that is not a JSON object is an error
-  # the model is told about, since running the tool with no arguments would only
-  # report a missing argument the model did send.
+  # arguments is an empty object. Almost-JSON (a raw newline in a Lua string, a
+  # stray backslash) is repaired (`Epix.JsonRepair`); anything still not a JSON
+  # object is an error the model is told about, with what it sent, since running
+  # the tool with no arguments would only report a missing argument it did send.
   @spec parse_args(String.t() | map() | nil) :: {:ok, map()} | {:error, String.t()}
   def parse_args(args) when is_map(args), do: {:ok, args}
   def parse_args(json) when json in [nil, ""], do: {:ok, %{}}
 
   def parse_args(json) when is_binary(json) do
-    case Jason.decode(json) do
+    case Epix.JsonRepair.decode(json) do
       {:ok, %{} = map} ->
         {:ok, map}
 
-      {:ok, _other} ->
-        {:error, "the arguments are JSON but not an object"}
+      {:ok, %{} = map, :repaired} ->
+        {:ok, map}
 
       {:error, error} ->
-        {:error, "the arguments are not valid JSON (#{Exception.message(error)})"}
+        {:error,
+         "the arguments are not valid JSON (#{Exception.message(error)}). " <>
+           "Received: #{excerpt(json)}"}
+
+      _not_an_object ->
+        {:error, "the arguments are JSON but not an object"}
     end
   end
+
+  defp excerpt(text) when byte_size(text) <= 300, do: text
+  defp excerpt(text), do: String.slice(text, 0, 300) <> "…"
 
   defp start_sandbox!(opts) do
     {:ok, pid} =
