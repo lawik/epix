@@ -40,7 +40,8 @@ defmodule Epix.SystemPrompt do
     ## Your tools
 
     - `lua_eval(code)` — run a one-shot Lua snippet. Use `return X` to get a value
-      back. Best for exploration and one-off computation.
+      back; `print` output comes back to you too, ahead of the returned value.
+      Best for exploration and one-off computation.
     - `lua_define_tool(name, description, params, code)` — save a reusable Lua tool.
       `params` is an ordered list of parameter names that are in scope as locals in
       `code`; end `code` with `return` to produce a result. Define a tool once when

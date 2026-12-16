@@ -16,6 +16,13 @@ defmodule Epix.Lua.Runtime do
   hits the call-depth cap, and a string bomb is refused before it is allocated.
   Each surfaces as an ordinary Lua runtime error the model can read and react to
   (and, being catchable, is recoverable with `pcall` inside the script).
+
+  ## Output
+
+  `print` goes to the model, not the host's stdout: what a run prints comes back
+  ahead of its return value (`=> value`), and ahead of the error when it fails, so
+  a script can print what it found as it goes. A run keeps the first
+  #{div(64 * 1024, 1024)} KiB it prints and says how much it dropped.
   """
 
   alias Epix.Lua.{Api, BytesApi, FsApi, GitApi, KvApi, TimeApi, WebApi}
@@ -23,6 +30,27 @@ defmodule Epix.Lua.Runtime do
   @type result :: {:ok, String.t()} | {:error, String.t()}
 
   @host_failure "Lua evaluation failed: a host function raised an unexpected error"
+
+  # What `print` collected during the current run. Lua runs inside the calling
+  # (sandbox) process one run at a time, and the buffer must survive a run that
+  # raises, so it lives in the process dictionary, reset by each run.
+  @output_key {__MODULE__, :output}
+  @max_output 64 * 1024
+
+  # Replaces the stdlib `print` (which writes to the host's stdout) with one that
+  # formats like Lua's, via `tostring`, and hands the line to the host. The host
+  # function is reachable only through the closure.
+  @print_lua """
+  do
+    local emit, tostring, select, concat = __epix_print, tostring, select, table.concat
+    print = function(...)
+      local parts = {}
+      for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+      emit(concat(parts, "\\t"))
+    end
+  end
+  __epix_print = nil
+  """
 
   # The budget allows for real work (filling and sorting a 100k-element table
   # takes well under 1M instructions) while ending a `while true do end` in a
@@ -88,12 +116,14 @@ defmodule Epix.Lua.Runtime do
     run(ctx, fn -> Lua.eval!(lua, script) end)
   end
 
-  defp build(nil), do: Lua.new(@limits) |> TimeApi.install() |> BytesApi.install()
+  defp build(nil),
+    do: Lua.new(@limits) |> install_print() |> TimeApi.install() |> BytesApi.install()
 
   defp build(ctx) when is_map(ctx) do
     @limits
     |> Keyword.merge(Map.get(ctx, :limits) || [])
     |> Lua.new()
+    |> install_print()
     |> TimeApi.install()
     |> BytesApi.install()
     |> maybe_install_kv(ctx)
@@ -129,6 +159,50 @@ defmodule Epix.Lua.Runtime do
 
   defp maybe_install_fs(lua, _ctx), do: lua
 
+  defp install_print(lua) do
+    lua = Lua.set!(lua, [:__epix_print], fn [line] -> collect(line) end)
+    {_, lua} = Lua.eval!(lua, @print_lua)
+    lua
+  end
+
+  defp collect(line) when is_binary(line) do
+    {lines, size, dropped} = Process.get(@output_key, {[], 0, 0})
+    bytes = byte_size(line) + 1
+
+    Process.put(
+      @output_key,
+      if(size + bytes <= @max_output,
+        do: {[line | lines], size + bytes, dropped},
+        else: {lines, size, dropped + bytes}
+      )
+    )
+
+    []
+  end
+
+  defp take_output() do
+    case Process.delete(@output_key) do
+      {[], _size, 0} ->
+        nil
+
+      {lines, _size, 0} ->
+        lines |> Enum.reverse() |> Enum.join("\n")
+
+      {lines, _size, dropped} ->
+        Enum.join(Enum.reverse(["[print output: #{dropped} more bytes dropped]" | lines]), "\n")
+
+      nil ->
+        nil
+    end
+  end
+
+  # Printed output leads; a return value after it is marked as one. A bare
+  # `return` after printing adds nothing.
+  defp with_output({status, text}, nil), do: {status, text}
+  defp with_output({:ok, "nil"}, output), do: {:ok, output}
+  defp with_output({:ok, text}, output), do: {:ok, output <> "\n=> " <> text}
+  defp with_output({:error, text}, output), do: {:error, output <> "\n" <> text}
+
   defp wrap(params, code) do
     "local function __tool(#{Enum.join(params, ", ")})\n#{code}\nend\n"
   end
@@ -136,6 +210,11 @@ defmodule Epix.Lua.Runtime do
   # A whole run is one commit: on success, the fs changes accumulated in the VM's
   # private state are persisted; a raised run commits nothing (they die with the VM).
   defp run(ctx, fun) do
+    Process.delete(@output_key)
+    ctx |> execute(fun) |> with_output(take_output())
+  end
+
+  defp execute(ctx, fun) do
     {results, lua} = fun.()
 
     case commit_fs(ctx, lua) do

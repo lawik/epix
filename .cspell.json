@@ -61,6 +61,7 @@
     "argmax",
     "pcall",
     "pathspec",
-    "pathspecs"
+    "pathspecs",
+    "tostring"
   ]
 }

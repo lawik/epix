@@ -106,6 +106,53 @@ defmodule Epix.Lua.RuntimeTest do
     end
   end
 
+  describe "print" do
+    test "goes to the model, ahead of the return value" do
+      assert Runtime.eval("print('a', 1, nil, true) print('b') return {1, 2}") ==
+               {:ok, "a\t1\tnil\ttrue\nb\n=> [1,2]"}
+    end
+
+    test "is the whole result when the run returns nothing" do
+      assert Runtime.eval("print('only this')") == {:ok, "only this"}
+      assert Runtime.eval("return 1") == {:ok, "1"}
+    end
+
+    test "formats values as tostring does" do
+      code = "print(setmetatable({}, {__tostring = function() return 'custom' end}), 2.5)"
+      assert Runtime.eval(code) == {:ok, "custom\t2.5"}
+    end
+
+    test "output printed before an error is kept with it" do
+      assert {:error, "looked at 3 rows\nLua runtime error: boom" <> _} =
+               Runtime.eval("print('looked at 3 rows') error('boom')")
+    end
+
+    test "never reaches the host's stdout" do
+      assert ExUnit.CaptureIO.capture_io(fn -> Runtime.eval("print('hi')") end) == ""
+    end
+
+    test "keeps the first 64 KiB and says how much it dropped" do
+      {:ok, text} = Runtime.eval("for i = 1, 10000 do print(string.rep('x', 99)) end return 1")
+
+      assert byte_size(text) < 66_000
+      assert text =~ ~r/\[print output: \d+ more bytes dropped\]\n=> 1$/
+    end
+
+    test "each run starts with empty output" do
+      Runtime.eval("print('first')")
+      assert Runtime.eval("return 2") == {:ok, "2"}
+    end
+
+    test "the host hook behind it is not reachable from Lua" do
+      assert Runtime.eval("return __epix_print") == {:ok, "nil"}
+    end
+
+    test "tool bodies print too" do
+      assert Runtime.run_tool(["n"], "print('n is', n) return n * 2", %{"n" => 4}) ==
+               {:ok, "n is\t4\n=> 8"}
+    end
+  end
+
   describe "formatting of returned values" do
     test "no value and nil are shown with the Lua spelling" do
       assert {:ok, "nil"} = Runtime.eval("local x = 1")
