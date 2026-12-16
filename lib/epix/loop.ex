@@ -59,7 +59,7 @@ defmodule Epix.Loop do
       state.step >= state.config.max_steps ->
         %{
           state
-          | context: answer_unrun(context, turn.tool_calls),
+          | context: answer_skipped(context, turn.tool_calls),
             phase: :done,
             result: turn.text,
             pending_calls: turn.tool_calls,
@@ -80,7 +80,7 @@ defmodule Epix.Loop do
   # Providers reject a conversation where a tool call has no result, so calls the
   # step limit kept from running are answered too. Otherwise the next run in the
   # same session would fail.
-  defp answer_unrun(context, calls) do
+  defp answer_skipped(context, calls) do
     Enum.reduce(calls, context, fn call, ctx ->
       Context.append(ctx, Context.tool_result(call.id, "Tool not run: step limit reached"))
     end)
