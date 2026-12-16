@@ -12,9 +12,21 @@ defmodule Epix.Session do
   The run executes off the GenServer call path (in a monitored worker, replying
   via `GenServer.reply` when done), so the Session stays responsive during a run:
   `cancel/1`, `steer/2`, `set_namespaces/2`, and `context/1` are answerable mid-run.
+
+  ## Crashes
+
+  A session with `:persist` writes its conversation to its log
+  (`Epix.SessionStore`) as a run goes: the prompt before the model is called,
+  each reply, an intent before tools run, and their results. A session that
+  crashes, or a node that goes down, loses at most the step in flight. When it
+  is started again with the same `:id` and `:persist`, it resumes from the log.
+  Tool calls the log shows unanswered get an answer: "interrupted" when an
+  intent was logged (the tool may or may not have taken effect, so the model
+  should check), "not run" when not. `Epix.SessionSupervisor` restarts a
+  crashed session this way. A run's worker dies with its session.
   """
 
-  use GenServer
+  use GenServer, restart: :transient
 
   alias Epix.{
     Abort,
@@ -163,6 +175,14 @@ defmodule Epix.Session do
   @spec id(t()) :: String.t()
   def id(session), do: GenServer.call(session, :id)
 
+  @doc """
+  Copies this session's conversation and grants to a new persisted session
+  `new_id` (`Epix.SessionStore.fork/4`), which `start_link(id: new_id, persist:
+  dir)` then resumes. The two share their kv and fs namespaces. Needs `:persist`.
+  """
+  @spec fork(t(), String.t()) :: :ok | {:error, :not_persisted | :exists}
+  def fork(session, new_id), do: GenServer.call(session, {:fork, new_id})
+
   @doc "Forces a save of the session now (no-op unless `:persist` was given)."
   @spec save(t()) :: :ok
   def save(session), do: GenServer.call(session, :save)
@@ -195,6 +215,7 @@ defmodule Epix.Session do
     state = %{
       id: id,
       session_db: session_db,
+      persist_dir: opts[:persist],
       sandbox: sandbox,
       owns_sandbox: owns_sandbox,
       context: restore_or_new(session_db, sandbox, system),
@@ -212,6 +233,9 @@ defmodule Epix.Session do
       queued: []
     }
 
+    # A resumed conversation may have changed (a new system prompt, interrupted
+    # calls answered): write that down before anything else happens.
+    persist(state)
     {:ok, state}
   end
 
@@ -277,8 +301,46 @@ defmodule Epix.Session do
       record ->
         if record.namespaces != [], do: Sandbox.set_namespaces(sandbox, record.namespaces)
         restore_tools(sandbox, Map.get(record, :tools, %{}))
-        Context.new(with_system(record.messages, system))
+
+        record.messages
+        |> with_system(system)
+        |> answer_unanswered(SessionStore.interrupted(db))
+        |> Context.new()
     end
+  end
+
+  @interrupted "Interrupted: the session stopped while this tool was running. It may or " <>
+                 "may not have taken effect; check before running it again."
+  @not_run "Not run: the session stopped before this tool ran."
+
+  # A conversation the log left with tool calls unanswered (the session stopped
+  # mid-step) is made whole, as providers require, and the model is told which
+  # calls may have run.
+  # Only the last assistant message can be left so: results follow their call
+  # directly, so only one followed by nothing but tool results is considered.
+  defp answer_unanswered(messages, interrupted) do
+    {tail, _rest} =
+      messages |> Enum.reverse() |> Enum.split_while(&(&1.role == :tool))
+
+    answered = MapSet.new(for %{tool_call_id: id} <- tail, do: id)
+
+    calls =
+      case Enum.at(messages, -(length(tail) + 1)) do
+        %{role: :assistant, tool_calls: [_ | _] = calls} ->
+          for call <- calls, not MapSet.member?(answered, call.id), do: call.id
+
+        _other ->
+          []
+      end
+
+    if calls != [] do
+      Logger.warning("Epix.Session: answered #{length(calls)} tool call(s) a stop left open")
+    end
+
+    messages ++
+      for id <- calls do
+        Context.tool_result(id, if(id in interrupted, do: @interrupted, else: @not_run))
+      end
   end
 
   defp with_system([%{role: :system} | rest], system), do: [Context.system(system) | rest]
@@ -355,6 +417,8 @@ defmodule Epix.Session do
         send(session, {:run_done, result, final})
       end)
 
+    reap_with_session(pid, abort)
+
     details = Keyword.get(opts, :details, false)
     run = %{from: from, pid: pid, ref: ref, abort: abort, steer: steer, details: details}
     {:noreply, %{state | run: run, queued: []}}
@@ -401,6 +465,15 @@ defmodule Epix.Session do
   end
 
   def handle_call(:id, _from, state), do: {:reply, state.id, state}
+
+  def handle_call({:fork, _new_id}, _from, %{session_db: nil} = state),
+    do: {:reply, {:error, :not_persisted}, state}
+
+  def handle_call({:fork, new_id}, _from, state) do
+    persist(state)
+    reply = SessionStore.fork(state.persist_dir, {:db, state.session_db, state.id}, new_id)
+    {:reply, reply, state}
+  end
 
   def handle_call(:save, _from, state) do
     persist(state)
@@ -454,13 +527,14 @@ defmodule Epix.Session do
   # The Session owns abort + steering so cancel/2 and steer/2 work; the caller's
   # other hook options pass through.
   defp run_opts(state, config, opts, abort, steer, model_fun) do
-    [
-      verbose: state.verbose,
-      abort: abort,
-      steering: fn -> Agent.get_and_update(steer, &{&1, []}) end,
-      compaction: Keyword.get(opts, :compaction, compaction_fun(model_fun, config, abort)),
-      telemetry_metadata: Map.merge(%{session_id: state.id}, opts[:telemetry_metadata] || %{})
-    ] ++
+    checkpoint(state) ++
+      [
+        verbose: state.verbose,
+        abort: abort,
+        steering: fn -> Agent.get_and_update(steer, &{&1, []}) end,
+        compaction: Keyword.get(opts, :compaction, compaction_fun(model_fun, config, abort)),
+        telemetry_metadata: Map.merge(%{session_id: state.id}, opts[:telemetry_metadata] || %{})
+      ] ++
       Keyword.take(opts, [
         :emit,
         :follow_up,
@@ -470,6 +544,37 @@ defmodule Epix.Session do
         :prepare_next_turn,
         :finish_turn
       ])
+  end
+
+  # A persisted session logs each change to the conversation as the run makes it.
+  defp checkpoint(%{session_db: nil}), do: []
+
+  defp checkpoint(%{session_db: db, context: context}) do
+    [
+      checkpoint: fn op -> SessionStore.record(db, op) end,
+      checkpoint_base: context.messages
+    ]
+  end
+
+  # The run worker is monitored, not linked, so a session that crashes would
+  # leave it running tools for no one. A small process watches both and stops
+  # the worker (and its Lua, through the abort token) if the session goes.
+  defp reap_with_session(worker, abort) do
+    session = self()
+
+    spawn(fn ->
+      session_ref = Process.monitor(session)
+      worker_ref = Process.monitor(worker)
+
+      receive do
+        {:DOWN, ^session_ref, :process, _, _} ->
+          Abort.cancel(abort)
+          Process.exit(worker, :kill)
+
+        {:DOWN, ^worker_ref, :process, _, _} ->
+          :ok
+      end
+    end)
   end
 
   # Contain a crashing run (e.g. a raising hook outside tool dispatch) so it

@@ -22,6 +22,12 @@ defmodule Epix.Runner.Hooks do
   It is the general form of `Epix.Loop.Config`'s `terminal_tools`, for a host
   that decides from the state: stop once a check passes, or send the model back
   when its answer is not acceptable yet.
+
+  `checkpoint` is told each change to the conversation as it happens, so a host
+  can write it down before the next step (`Epix.Session` logs it to its
+  `Epix.SessionStore`): `{:append, messages}`, `{:replace, messages}` when the
+  conversation was rewritten (compaction), and `{:intent, call_ids}` just before
+  tool calls run. It is called in the run's process; a raise fails the run.
   """
 
   @type messages :: [ReqLLM.Message.t()]
@@ -37,7 +43,8 @@ defmodule Epix.Runner.Hooks do
                           :continue
                           | :end
                           | {:end, String.t() | nil}
-                          | {:inject, [String.t() | list()]})
+                          | {:inject, [String.t() | list()]}),
+          checkpoint: ({:append | :replace, messages()} | {:intent, [String.t()]} -> any())
         }
 
   defstruct steering: &__MODULE__.no_messages/0,
@@ -47,9 +54,10 @@ defmodule Epix.Runner.Hooks do
             before_tool_call: &__MODULE__.allow/1,
             after_tool_call: &__MODULE__.keep/2,
             prepare_next_turn: &Function.identity/1,
-            finish_turn: &__MODULE__.continue/1
+            finish_turn: &__MODULE__.continue/1,
+            checkpoint: &__MODULE__.no_checkpoint/1
 
-  @keys ~w(steering follow_up compaction transform_context before_tool_call after_tool_call prepare_next_turn finish_turn)a
+  @keys ~w(steering follow_up compaction transform_context before_tool_call after_tool_call prepare_next_turn finish_turn checkpoint)a
 
   @doc "Builds hooks from run options, falling back to the struct defaults."
   @spec from_opts(keyword()) :: t()
@@ -76,4 +84,8 @@ defmodule Epix.Runner.Hooks do
   @doc false
   @spec continue(Epix.Loop.State.t()) :: :continue
   def continue(_state), do: :continue
+
+  @doc false
+  @spec no_checkpoint(term()) :: :ok
+  def no_checkpoint(_op), do: :ok
 end

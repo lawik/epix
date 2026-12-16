@@ -39,10 +39,11 @@ defmodule Epix.Runner do
 
   Options: `:emit` (`Epix.Event.emit`, default no-op), `:abort` (`Epix.Abort.t`,
   default a fresh token), `:verbose` (log, default false), `:telemetry_metadata`
-  (a map merged into every `Epix.Telemetry` event of the run), and any
-  `Epix.Runner.Hooks` field (`:steering`, `:follow_up`, `:compaction`,
-  `:transform_context`, `:before_tool_call`, `:after_tool_call`,
-  `:prepare_next_turn`, `:finish_turn`).
+  (a map merged into every `Epix.Telemetry` event of the run),
+  `:checkpoint_base` (the messages the `:checkpoint` hook already has, default
+  none), and any `Epix.Runner.Hooks` field (`:steering`, `:follow_up`,
+  `:compaction`, `:transform_context`, `:before_tool_call`, `:after_tool_call`,
+  `:prepare_next_turn`, `:finish_turn`, `:checkpoint`).
   """
   @spec run(Loop.State.t(), model_fun(), tool_fun(), keyword()) ::
           {Loop.result(), Loop.State.t()}
@@ -56,17 +57,55 @@ defmodule Epix.Runner do
       },
       hooks: Hooks.from_opts(opts),
       verbose: Keyword.get(opts, :verbose, false),
-      meta: Keyword.get(opts, :telemetry_metadata) || %{}
+      meta: Keyword.get(opts, :telemetry_metadata) || %{},
+      ref: make_ref()
     }
+
+    Process.put({__MODULE__, run.ref}, Keyword.get(opts, :checkpoint_base, []))
 
     Telemetry.span([:epix, :run], Map.put(run.meta, :step, state.step), fn ->
       {result, final} = drive(state, run)
+      # A cancel answers calls it kept from running after the last step.
+      checkpoint(final, run)
+      Process.delete({__MODULE__, run.ref})
       stop = %{outcome: elem(result, 0), stop_reason: final.stop_reason, steps: final.step}
       {{result, final}, %{}, stop}
     end)
   end
 
+  # Tells the checkpoint hook how the conversation changed since it was last
+  # told: messages appended, or (when what it had is no longer a prefix, as after
+  # a compaction) a replacement.
+  defp checkpoint(state, %Run{hooks: hooks, ref: ref}) do
+    if hooks.checkpoint != (&Hooks.no_checkpoint/1) do
+      known = Process.get({__MODULE__, ref}, [])
+      messages = state.context.messages
+
+      cond do
+        messages == known ->
+          :ok
+
+        prefix?(known, messages) ->
+          hooks.checkpoint.({:append, Enum.drop(messages, length(known))})
+
+        true ->
+          hooks.checkpoint.({:replace, messages})
+      end
+
+      Process.put({__MODULE__, ref}, messages)
+    end
+
+    :ok
+  end
+
+  defp prefix?(known, messages) do
+    count = length(known)
+    length(messages) >= count and Enum.take(messages, count) == known
+  end
+
   defp drive(state, %Run{ctx: ctx} = run) do
+    checkpoint(state, run)
+
     # A set cancellation token wins, even on a run-completing turn (the cancel
     # may land while the final model call is in flight).
     if Abort.cancelled?(ctx.abort) do
@@ -97,6 +136,8 @@ defmodule Epix.Runner do
 
   defp step({:call_model, state}, %Run{ctx: ctx} = run) do
     state = state |> pull_steering(run) |> maybe_compact(run)
+    # Steering and compaction are written down before the (long) model call.
+    checkpoint(state, run)
     ctx.emit.({:status, :thinking})
     ctx.emit.({:request, %{step: state.step}})
     started = System.monotonic_time(:millisecond)
@@ -122,6 +163,8 @@ defmodule Epix.Runner do
   end
 
   defp step({:run_tools, calls, state}, %Run{} = run) do
+    ids = Enum.map(calls, & &1.id)
+    run.hooks.checkpoint.({:intent, ids})
     run.ctx.emit.({:status, :running_tools})
     results = run_tools(calls, run, state)
 
