@@ -6,6 +6,11 @@ defmodule Epix.Lua.Sandbox do
   actual compilation/execution is delegated to `Epix.Lua.Runtime`, which builds a
   fresh isolated VM per call. This GenServer only holds durable data, which keeps
   it easy to later snapshot to disk or front with a `Solve` controller for the UI.
+
+  Each `eval/3` and `run_tool/4` runs in a process of its own that is killed when
+  its time is up, so a run that times out stops there: its `fs` changes, which
+  commit only when a run completes, are not saved, and the next call does not
+  queue behind it. `kv` and `git` writes it made before the stop stand.
   """
 
   use GenServer
@@ -14,10 +19,14 @@ defmodule Epix.Lua.Sandbox do
 
   @type tool :: %{description: String.t(), params: [String.t()], code: String.t()}
 
-  # How long a caller waits for one Lua run. CPU is bounded by the VM's
-  # instruction budget (`Epix.Lua.Runtime.limits/0`); this covers the host calls a
-  # run makes, such as web requests with their own 30 s receive timeout.
+  # How long one Lua run may take. CPU is bounded by the VM's instruction budget
+  # (`Epix.Lua.Runtime.limits/0`); this covers the host calls a run makes, such as
+  # web requests with their own 30 s receive timeout.
   @run_timeout 120_000
+
+  # The sandbox stops a run itself at its timeout; the caller waits this much
+  # longer for the reply, and gives up only if the sandbox is stuck.
+  @reply_margin 5_000
 
   # --- client API ---
 
@@ -39,8 +48,8 @@ defmodule Epix.Lua.Sandbox do
   @doc """
   Evaluates a one-shot Lua snippet.
 
-  Waits up to `timeout` ms (default #{@run_timeout}) and returns an error rather
-  than exiting the caller when the run takes longer.
+  Stops the run after `timeout` ms (default #{@run_timeout}) and returns an error
+  rather than exiting the caller.
   """
   @spec eval(GenServer.server(), String.t(), timeout()) :: Runtime.result()
   def eval(server, code, timeout \\ @run_timeout),
@@ -53,7 +62,7 @@ defmodule Epix.Lua.Sandbox do
     GenServer.call(server, {:define_tool, name, description, params, code})
   end
 
-  @doc "Runs a previously defined tool with an argument map (string keys). Times out like `eval/3`."
+  @doc "Runs a previously defined tool with an argument map (string keys). Stops like `eval/3`."
   @spec run_tool(GenServer.server(), String.t(), map(), timeout()) :: Runtime.result()
   def run_tool(server, name, args, timeout \\ @run_timeout),
     do: run_call(server, {:run_tool, name, args}, timeout)
@@ -76,11 +85,38 @@ defmodule Epix.Lua.Sandbox do
   def namespaces(server), do: GenServer.call(server, :namespaces)
 
   defp run_call(server, request, timeout) do
-    GenServer.call(server, request, timeout)
+    GenServer.call(server, {:run, request, timeout}, timeout + @reply_margin)
   catch
     :exit, {:timeout, _} ->
       {:error, "Lua run timed out after #{timeout} ms"}
   end
+
+  # Runs `fun` in a process of its own, returning its result, or killing it once
+  # `timeout` ms have passed. The result travels in the exit reason, so a run
+  # that finishes as it is being killed still counts. Not linked: a run that
+  # exits abnormally is reported, and does not take the sandbox down.
+  defp contained(fun, timeout) do
+    {pid, ref} = spawn_monitor(fn -> exit({:epix_result, fun.()}) end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, reason} -> outcome(reason, timeout)
+    after
+      timeout ->
+        Process.exit(pid, :kill)
+        receive do: ({:DOWN, ^ref, :process, ^pid, reason} -> outcome(reason, timeout))
+    end
+  end
+
+  defp outcome({:epix_result, result}, _timeout), do: result
+
+  defp outcome(:killed, timeout) do
+    {:error,
+     "Lua run timed out after #{timeout} ms and was stopped. Its fs changes were not " <>
+       "saved; kv and git writes it made before the stop stand."}
+  end
+
+  defp outcome(_reason, _timeout),
+    do: {:error, "Lua evaluation failed: the run exited unexpectedly"}
 
   # --- server ---
 
@@ -104,8 +140,9 @@ defmodule Epix.Lua.Sandbox do
   end
 
   @impl true
-  def handle_call({:eval, code}, _from, state) do
-    {:reply, Runtime.eval(code, lua_ctx(state)), state}
+  def handle_call({:run, {:eval, code}, timeout}, _from, state) do
+    ctx = lua_ctx(state)
+    {:reply, contained(fn -> Runtime.eval(code, ctx) end, timeout), state}
   end
 
   def handle_call({:define_tool, name, description, params, code}, _from, state) do
@@ -120,10 +157,12 @@ defmodule Epix.Lua.Sandbox do
     end
   end
 
-  def handle_call({:run_tool, name, args}, _from, state) do
+  def handle_call({:run, {:run_tool, name, args}, timeout}, _from, state) do
     case Map.fetch(state.tools, name) do
       {:ok, %{params: params, code: code}} ->
-        {:reply, Runtime.run_tool(params, code, normalize_args(args), lua_ctx(state)), state}
+        {args, ctx} = {normalize_args(args), lua_ctx(state)}
+        run = fn -> Runtime.run_tool(params, code, args, ctx) end
+        {:reply, contained(run, timeout), state}
 
       :error ->
         {:reply,

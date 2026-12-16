@@ -159,19 +159,51 @@ defmodule Epix.Lua.SandboxTest do
       def docs(_ms), do: ""
     end
 
-    test "a run that outlives the timeout returns an error instead of exiting" do
-      {:ok, s} = Sandbox.start_link(apis: [{SlowApi, 300}])
+    defmodule ExitingApi do
+      @behaviour Epix.Lua.Api
 
-      assert {:error, "Lua run timed out after 50 ms"} =
+      @impl true
+      def install(lua, _opts), do: Lua.set!(lua, ["bye", "now"], fn _args -> exit(:gone) end)
+
+      @impl true
+      def docs(_opts), do: ""
+    end
+
+    test "a run that outlives the timeout is stopped and returns an error" do
+      {:ok, s} = Sandbox.start_link(apis: [{SlowApi, 5_000}])
+
+      assert {:error, "Lua run timed out after 50 ms and was stopped." <> _} =
                Sandbox.eval(s, "return slow.wait()", 50)
 
       :ok = Sandbox.define_tool(s, "w", "waits", [], "return slow.wait()")
 
-      assert {:error, "Lua run timed out after 50 ms"} =
+      assert {:error, "Lua run timed out after 50 ms and was stopped." <> _} =
                Sandbox.run_tool(s, "w", %{}, 50)
 
-      # The sandbox finishes the slow runs and keeps serving.
-      assert {:ok, "true"} = Sandbox.eval(s, "return slow.wait()", 5_000)
+      # Nothing is still running: the next call is answered at once.
+      {elapsed, result} = :timer.tc(fn -> Sandbox.eval(s, "return 1") end, :millisecond)
+      assert result == {:ok, "1"}
+      assert elapsed < 1_000
+    end
+
+    @tag :tmp_dir
+    test "a stopped run's fs changes are not saved", %{tmp_dir: dir} do
+      {:ok, s} =
+        Sandbox.start_link(fs: Path.join(dir, "fs"), namespaces: ["ns"], apis: [{SlowApi, 5_000}])
+
+      assert {:error, "Lua run timed out" <> _} =
+               Sandbox.eval(s, ~s{fs.write("ns", "a.txt", "x") slow.wait()}, 100)
+
+      assert {:ok, "true"} = Sandbox.eval(s, ~s{return fs.read("ns", "a.txt") == nil})
+    end
+
+    test "a run that exits is reported, and the sandbox keeps serving" do
+      {:ok, s} = Sandbox.start_link(apis: [{ExitingApi, nil}])
+
+      assert Sandbox.eval(s, "return bye.now()") ==
+               {:error, "Lua evaluation failed: the run exited unexpectedly"}
+
+      assert {:ok, "2"} = Sandbox.eval(s, "return 1 + 1")
     end
   end
 
