@@ -13,7 +13,8 @@ defmodule Epix.Tui do
   URL kept visible for terminal auto-detection). All wrapping measures display
   columns via `TermUI.Renderer.DisplayWidth`, over-estimating ambiguous
   clusters: wide text may wrap a little early, but rows never exceed the
-  terminal width, so nothing is clipped.
+  terminal width, so nothing is clipped. Text is normalised first
+  (`normalize/1`): control characters measure as zero columns but draw as one.
 
   Start interactively with `Epix.Tui.run(session_opts: Epix.Model.from_env())`.
 
@@ -43,6 +44,13 @@ defmodule Epix.Tui do
   @result_cap 3
   @input_cap 5
   @history_cap 100
+  @tab_stop 4
+
+  # C0 controls other than tab and newline (CR is folded into LF first), DEL
+  # and the C1 controls: term_ui measures each as zero columns but draws it
+  # as a one-column space.
+  @control_chars Enum.map(Enum.to_list(0x00..0x1F) -- [?\t, ?\n], &<<&1>>) ++
+                   [<<0x7F>>] ++ Enum.map(0x80..0x9F, &<<&1::utf8>>)
 
   @doc """
   Runs the TUI, blocking until quit. Starts its own `Epix.Chat.App` with
@@ -130,7 +138,7 @@ defmodule Epix.Tui do
   def update({:char, char}, state), do: {insert(state, char), []}
 
   def update({:paste, content}, state) do
-    {insert(state, String.replace(content, "\n", " ")), []}
+    {insert(state, content |> normalize() |> String.replace("\n", " ")), []}
   end
 
   def update(:backspace, %{cursor: 0} = state), do: {state, []}
@@ -243,6 +251,45 @@ defmodule Epix.Tui do
 
   def handle_info(_message, state), do: state
 
+  @doc """
+  Makes text safe to measure and wrap: CRLF and lone CR become LF, a tab
+  becomes spaces up to the next #{@tab_stop}-column stop, and any other C0 or C1
+  control character (or DEL) becomes a space.
+
+  `TermUI.Renderer.DisplayWidth` counts control characters as zero columns,
+  but term_ui's cell sanitiser draws each one as a one-column space, so text
+  that still holds them renders wider than it was measured.
+  """
+  @spec normalize(String.t()) :: String.t()
+  def normalize(text) when is_binary(text) do
+    text
+    |> String.replace(["\r\n", "\r"], "\n")
+    |> String.replace(@control_chars, " ")
+    |> expand_tabs()
+  end
+
+  defp expand_tabs(text) do
+    if String.contains?(text, "\t") do
+      text |> String.split("\n") |> Enum.map_join("\n", &expand_line_tabs/1)
+    else
+      text
+    end
+  end
+
+  # Tab stops count display columns from the start of the line.
+  defp expand_line_tabs(line) do
+    [first | rest] = String.split(line, "\t")
+
+    {expanded, _column} =
+      Enum.reduce(rest, {[first], DisplayWidth.string_width(first)}, fn segment, {acc, column} ->
+        pad = @tab_stop - rem(column, @tab_stop)
+        width = column + pad + DisplayWidth.string_width(segment)
+        {[acc, String.duplicate(" ", pad), segment], width}
+      end)
+
+    IO.iodata_to_binary(expanded)
+  end
+
   @impl TermUI.Elm
   def view(%{width: width, height: height} = state) do
     input = input_rows(state, width)
@@ -291,6 +338,7 @@ defmodule Epix.Tui do
 
   defp markdown_rows(body, width) do
     body
+    |> normalize()
     |> Markdown.render(width)
     |> Enum.flat_map(&fit_spans(&1, width))
   end
@@ -385,13 +433,13 @@ defmodule Epix.Tui do
   defp clamp(value, low, high), do: value |> max(low) |> min(high)
 
   defp rows(body, width, style) do
-    body |> wrap(width) |> Enum.map(&[{&1, style}])
+    body |> normalize() |> wrap(width) |> Enum.map(&[{&1, style}])
   end
 
-  defp capped(body, width, :all), do: wrap(body, width)
+  defp capped(body, width, :all), do: body |> normalize() |> wrap(width)
 
   defp capped(body, width, cap) do
-    lines = wrap(body, width)
+    lines = body |> normalize() |> wrap(width)
 
     case Enum.split(lines, cap) do
       {shown, []} -> shown

@@ -183,6 +183,11 @@ defmodule Epix.TuiTest do
       assert %{input: "ab cd", cursor: 4} = state
     end
 
+    test "paste normalises CRLF, lone CR, tabs and control characters", %{state: state} do
+      {state, []} = Tui.update({:paste, "a\r\nb\tc\rd\e[1m"}, state)
+      assert %{input: "a b   c d [1m", cursor: 13} = state
+    end
+
     test "the cursor block renders at the caret position", %{state: state} do
       state = type(state, "abc")
       {state, []} = Tui.update({:move, -2}, state)
@@ -670,6 +675,30 @@ defmodule Epix.TuiTest do
       assert Enum.all?(gap, &(&1 == ""))
     end
 
+    test "tabs and control characters in tool and assistant text are measured as drawn", %{
+      state: state
+    } do
+      code = "if x then\r\n\ty = 1\r\nend"
+      result = "\t\t\tdeep\rnext\e[31m"
+      entry = %{role: :tool, name: "t", code: code, result: result, ok: true, done: true}
+      assistant = %{role: :assistant, text: "```lua\nfor i=1,3 do\n\tprint(i)\nend\n```"}
+      lines = lines_at(state, 16, 24, [entry, assistant])
+      out = Enum.join(lines, "\n")
+
+      # Tabs indent to the next stop instead of collapsing to one cell.
+      assert out =~ "│     y = 1"
+      assert out =~ "    print(i)"
+      # A lone CR is a line break, not a cell.
+      assert "  next [31m" in lines
+
+      # term_ui draws one cell per grapheme: no row may hold more than fit, or
+      # any character the cell sanitiser would draw differently than measured.
+      for line <- lines do
+        refute line =~ ~r/[\x00-\x1F\x7F]/
+        assert length(String.graphemes(line)) <= 16
+      end
+    end
+
     test "terminals narrower than the tool gutter still show every character", %{
       state: state
     } do
@@ -677,6 +706,27 @@ defmodule Epix.TuiTest do
       out = state |> lines_at(3, 24, [entry]) |> Enum.join("\n")
 
       for row <- ["│ a", "│ b", "  x", "  y"], do: assert(out =~ row)
+    end
+  end
+
+  describe "normalize/1" do
+    test "folds CRLF and lone CR into LF" do
+      assert Tui.normalize("a\r\nb\rc\n\r\nd") == "a\nb\nc\n\nd"
+    end
+
+    test "expands tabs to the next four-column stop, per line" do
+      assert Tui.normalize("\tx") == "    x"
+      assert Tui.normalize("ab\tc") == "ab  c"
+      assert Tui.normalize("abcd\te") == "abcd    e"
+      assert Tui.normalize("a\t\tb") == "a       b"
+      # Stops count display columns: a wide character takes two.
+      assert Tui.normalize("你\tx") == "你  x"
+      assert Tui.normalize("abc\n\tx\r\n12\ty") == "abc\n    x\n12  y"
+    end
+
+    test "turns other C0 and C1 controls and DEL into spaces" do
+      assert Tui.normalize("a\0b\ac\ed\x7Fe\u0085f\u009Bg") == "a b c d e f g"
+      assert Tui.normalize("plain text, é 你 👍🏽") == "plain text, é 你 👍🏽"
     end
   end
 
