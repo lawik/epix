@@ -699,6 +699,57 @@ defmodule Epix.TuiTest do
       end
     end
 
+    test "a long draft takes at most h - 2 rows, keeping the status bar and a transcript row",
+         %{state: state} do
+      state = type(state, String.duplicate("word ", 40))
+      lines = lines_at(state, 20, 6, [%{role: :user, text: "visible"}])
+
+      assert length(lines) == 6
+      # The one transcript row is the blank that closes the message.
+      assert [transcript, status | input] = lines
+      assert transcript == ""
+      assert status =~ "ready"
+      assert length(input) == 4
+      assert List.last(input) =~ "▌"
+    end
+
+    test "tiny terminals render exactly their height without crashing", %{state: state} do
+      tool = %{
+        role: :tool,
+        name: "t",
+        code: "a\tb\nc",
+        result: "x\ny\nz\nw",
+        ok: false,
+        done: true
+      }
+
+      messages = [
+        %{role: :user, text: "hello there"},
+        %{role: :assistant, text: "# Head\n\n- item **one**\n\n```elixir\nx = 1\n```\n\n你好"},
+        tool,
+        %{role: :error, text: "error: :boom"}
+      ]
+
+      state = state |> type("a fairly long draft") |> with_messages(messages)
+
+      for width <- 1..5, height <- 0..3 do
+        {state, []} = Tui.update({:resize, width, height}, state)
+        assert length(state |> Tui.view() |> texts()) == height
+
+        # Scrolling and expanding stay in bounds, and the draft keeps its row.
+        state =
+          Enum.reduce([{:scroll, :up}, :toggle_expand, {:scroll, :down}], state, fn msg, state ->
+            {state, []} = Tui.update(msg, state)
+            state
+          end)
+
+        lines = state |> Tui.view() |> texts()
+        assert length(lines) == height
+        if height > 0, do: assert(List.last(lines) =~ "▌")
+        if height >= 2, do: assert(Enum.at(lines, -2) =~ String.slice(" ready", 0, width))
+      end
+    end
+
     test "terminals narrower than the tool gutter still show every character", %{
       state: state
     } do

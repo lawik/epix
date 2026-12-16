@@ -291,9 +291,8 @@ defmodule Epix.Tui do
   end
 
   @impl TermUI.Elm
-  def view(%{width: width, height: height} = state) do
-    input = input_rows(state, width)
-    transcript_height = max(height - 1 - length(input), 1)
+  def view(%{width: width} = state) do
+    {transcript_height, status_height, input} = frame(state)
 
     visible =
       state
@@ -302,12 +301,23 @@ defmodule Epix.Tui do
       |> Enum.take(-transcript_height)
 
     padding = List.duplicate([{"", nil}], transcript_height - length(visible))
-
-    rows =
-      padding ++
-        visible ++ [status_row(state, width)] ++ Enum.map(input, &[{&1, nil}])
+    status = List.duplicate(status_row(state, width), status_height)
+    rows = padding ++ visible ++ status ++ Enum.map(input, &[{&1, nil}])
 
     stack(:vertical, Enum.map(rows, &Markdown.render_line_to_node/1))
+  end
+
+  # Splits the height into transcript, status bar and input rows, which add up
+  # to exactly the terminal height so nothing is pushed off-screen. The draft
+  # keeps its prompt row and takes at most h - 2 rows, leaving the status bar
+  # and a transcript row from three rows up; below that the transcript gets
+  # none, and a one-row terminal shows only the draft.
+  defp frame(%{width: width, height: height} = state) do
+    height = max(height, 0)
+    cap = if height >= 3, do: min(height - 2, @input_cap), else: min(height, 1)
+    input = state |> input_rows(width) |> Enum.take(-cap)
+    status_height = min(height - length(input), 1)
+    {height - status_height - length(input), status_height, input}
   end
 
   # --- transcript (each row is a styled line: a list of {text, style} spans) ---
@@ -395,14 +405,13 @@ defmodule Epix.Tui do
   defp status_label(:running_tools), do: "running tools…"
 
   # The draft wraps like any other text; the cursor block sits at the caret so
-  # editing position is visible. Long drafts show their tail, capped so the
-  # transcript keeps room.
+  # editing position is visible. Long drafts show their tail; frame/1 caps how
+  # many rows so the transcript keeps room.
   defp input_rows(state, width) do
     {before, aft} = split_input(state)
 
     ("» " <> Enum.join(before) <> "▌" <> Enum.join(aft))
     |> wrap(max(width - 1, 1))
-    |> Enum.take(-@input_cap)
   end
 
   # --- helpers ---
@@ -424,9 +433,8 @@ defmodule Epix.Tui do
     input |> String.graphemes() |> Enum.split(cursor)
   end
 
-  defp max_scroll(%{width: width, height: height} = state) do
-    input_height = length(input_rows(state, width))
-    transcript_height = max(height - 1 - input_height, 1)
+  defp max_scroll(%{width: width} = state) do
+    {transcript_height, _status_height, _input} = frame(state)
     max(length(transcript_rows(state, width)) - transcript_height, 0)
   end
 
