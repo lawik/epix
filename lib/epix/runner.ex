@@ -135,8 +135,11 @@ defmodule Epix.Runner do
     )
     |> Enum.zip(calls)
     |> Enum.map(fn
-      {{:ok, result}, _call} -> result
-      {{:exit, reason}, call} -> %{id: call.id, body: "Tool crashed: #{inspect(reason)}"}
+      {{:ok, result}, _call} ->
+        result
+
+      {{:exit, reason}, call} ->
+        %{id: call.id, body: "Tool crashed: #{inspect(reason)}", ran: false}
     end)
   end
 
@@ -249,33 +252,35 @@ defmodule Epix.Runner do
   defp run_one(call, %Run{ctx: ctx} = run) do
     log(run.verbose, "tool #{call.function.name} #{call.function.arguments}")
     ctx.emit.({:tool_start, %{name: call.function.name}})
-    body = execute_tool(call, run)
+    {ran, body} = execute_tool(call, run)
     log(run.verbose, "  -> #{truncate(body)}")
     ctx.emit.({:tool_result, %{name: call.function.name, body: body}})
-    %{id: call.id, body: body}
+    %{id: call.id, body: body, ran: ran}
   end
 
-  # Tool/hook execution is contained: a raise becomes a tool result the model can
-  # see rather than crashing the run/Session. Cancellation is honored per tool.
+  # Returns whether the tool ran, and its result. Tool/hook execution is contained:
+  # a raise becomes a tool result the model can see rather than crashing the
+  # run/Session. Cancellation is honored per tool.
   defp execute_tool(call, %Run{ctx: ctx, hooks: hooks} = run) do
     if Abort.cancelled?(ctx.abort) do
-      "Tool not run: cancelled"
+      {false, "Tool not run: cancelled"}
     else
-      call |> hooks.after_tool_call.(run_or_block(call, run)) |> to_body()
+      {ran, body} = run_or_block(call, run)
+      {ran, call |> hooks.after_tool_call.(body) |> to_body()}
     end
   rescue
-    exception -> "Tool crashed: #{Exception.message(exception)}"
+    exception -> {false, "Tool crashed: #{Exception.message(exception)}"}
   catch
-    kind, reason -> "Tool crashed: #{inspect({kind, reason})}"
+    kind, reason -> {false, "Tool crashed: #{inspect({kind, reason})}"}
   end
 
   # before_tool_call must return :ok or {:block, reason}; anything else fails
   # closed (blocks), so a buggy permission hook never silently allows a tool.
   defp run_or_block(call, %Run{ctx: ctx, hooks: hooks, tool_fun: tool_fun}) do
     case hooks.before_tool_call.(call) do
-      :ok -> tool_fun.(call, ctx)
-      {:block, reason} -> "Tool blocked: #{reason}"
-      other -> "Tool blocked: before_tool_call returned #{inspect(other)}"
+      :ok -> {true, tool_fun.(call, ctx)}
+      {:block, reason} -> {false, "Tool blocked: #{reason}"}
+      other -> {false, "Tool blocked: before_tool_call returned #{inspect(other)}"}
     end
   end
 

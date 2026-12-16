@@ -206,6 +206,46 @@ defmodule Epix.LoopTest do
       assert final.step == 2
     end
 
+    test "a terminal tool ends the run with its result, without another model call" do
+      call = tool_call("c1", "restart_app", "{}")
+      turn = %Turn{message: assistant_with_call(call), tool_calls: [call]}
+
+      for terminal <- [["restart_app"], :all] do
+        {model_fun, _} = scripted([turn])
+        state = init_state(terminal_tools: terminal)
+        {result, final} = Runner.run(state, model_fun, fn _c, _rctx -> "restarted" end)
+
+        assert result == {:ok, "restarted"}
+        assert final.stop_reason == :terminal_tool
+        assert Enum.map(final.context.messages, & &1.role) == [:user, :assistant, :tool]
+      end
+    end
+
+    test "a tool that is not terminal still goes back to the model" do
+      call = tool_call("c1", "get_report", "{}")
+      turn = %Turn{message: assistant_with_call(call), tool_calls: [call]}
+      answer = %Turn{message: assistant_msg(), text: "all fine", finish_reason: :stop}
+      {model_fun, _} = scripted([turn, answer])
+      state = init_state(terminal_tools: ["restart_app"])
+
+      assert {{:ok, "all fine"}, _} = Runner.run(state, model_fun, fn _c, _rctx -> "disk 40%" end)
+    end
+
+    test "a blocked or crashed terminal tool goes back to the model" do
+      call = tool_call("c1", "restart_app", "{}")
+      turn = %Turn{message: assistant_with_call(call), tool_calls: [call]}
+      answer = %Turn{message: assistant_msg(), text: "could not restart", finish_reason: :stop}
+      state = init_state(terminal_tools: ["restart_app"])
+
+      for {tool_fun, opts} <- [
+            {fn _c, _rctx -> "x" end, [before_tool_call: fn _ -> {:block, "no"} end]},
+            {fn _c, _rctx -> raise "boom" end, []}
+          ] do
+        {model_fun, _} = scripted([turn, answer])
+        assert {{:ok, "could not restart"}, _} = Runner.run(state, model_fun, tool_fun, opts)
+      end
+    end
+
     test "emits status, assistant, and tool_result events" do
       call = tool_call("c1", "lua_eval", ~s({"code":"return 2+2"}))
 

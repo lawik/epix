@@ -4,9 +4,9 @@ defmodule Epix.Loop do
 
   Models the same control flow as Pi's `runLoop`, with all side effects removed:
   call the model, run any tool calls it requests, feed the results back, repeat
-  until the model stops calling tools (or `max_steps` is hit). The two load-bearing
-  effects in Pi's loop, the model stream and tool execution, are not performed
-  here; `next/1` returns a description of the next effect and the caller
+  until the model stops calling tools, a terminal tool has run, or `max_steps` is
+  hit. The two load-bearing effects in Pi's loop, the model stream and tool
+  execution, are not performed here; `next/1` returns a description of the next effect and the caller
   (`Epix.Runner`) performs it and folds the outcome back in via `apply_turn/2`,
   `apply_error/2`, or `apply_tool_results/2`.
 
@@ -152,17 +152,43 @@ defmodule Epix.Loop do
   @doc """
   Folds tool results back into the context and advances the step.
 
-  `results` is a list of `%{id: tool_call_id, body: text}` in call order.
+  `results` is a list of `%{id: tool_call_id, body: text}` in call order, with
+  `ran: false` on a call that was blocked, cancelled or crashed.
+
+  If one of the calls was to a terminal tool (`config.terminal_tools`, a list of
+  names or `:all`), the run is done and its body is the result: the model is not
+  called again. One that did not run does not end the run, so the model can react.
   """
-  @spec apply_tool_results(State.t(), [%{id: String.t(), body: String.t()}]) :: State.t()
+  @spec apply_tool_results(State.t(), [
+          %{
+            required(:id) => String.t(),
+            required(:body) => String.t(),
+            optional(:ran) => boolean()
+          }
+        ]) :: State.t()
   def apply_tool_results(%State{} = state, results) when is_list(results) do
     context =
       Enum.reduce(results, state.context, fn %{id: id, body: body}, ctx ->
         Context.append(ctx, Context.tool_result(id, body))
       end)
 
-    %{state | context: context, phase: :model, pending_calls: [], step: state.step + 1}
+    next = %{state | context: context, phase: :model, pending_calls: [], step: state.step + 1}
+
+    case terminal_result(state, results) do
+      nil -> next
+      body -> %{next | phase: :done, result: body, stop_reason: :terminal_tool}
+    end
   end
+
+  defp terminal_result(%State{config: %{terminal_tools: []}}, _results), do: nil
+
+  defp terminal_result(%State{config: config, pending_calls: calls}, results) do
+    terminal = for c <- calls, terminal?(c.function.name, config.terminal_tools), do: c.id
+    Enum.find_value(results, &if(&1.id in terminal and Map.get(&1, :ran, true), do: &1.body))
+  end
+
+  defp terminal?(_name, :all), do: true
+  defp terminal?(name, names), do: name in names
 
   @doc "The terminal result of the run, valid once `phase` is `:done`."
   @spec result(State.t()) :: result()

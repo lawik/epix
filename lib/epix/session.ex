@@ -73,7 +73,11 @@ defmodule Epix.Session do
   fresh UUID), `:persist` (a base directory; the session is saved to its **own**
   CubDB at `<dir>/<id>` — a separate backend from any kv `:store` — after each run
   and capability change, and is resumed from there if it already exists),
-  `:max_steps`, `:temperature`, `:max_tokens`,
+  `:max_steps`, `:terminal_tools` (tools that end the run once they have run:
+  `run/3` returns the tool's result and the model is not called again to comment on
+  it. A list of names, or `:all` for headless one-shot use; default `[]`. Name only
+  the acting tools if the model must read something first), `:temperature`,
+  `:max_tokens`,
   `:receive_timeout` (per-request HTTP timeout, ms, default 60_000), `:verbose`,
   `:system_prompt`, `:name`.
   """
