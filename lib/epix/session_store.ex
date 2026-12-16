@@ -20,9 +20,12 @@ defmodule Epix.SessionStore do
   @record_key :record
 
   @type session_record :: %{
-          messages: [ReqLLM.Message.t()],
-          namespaces: [String.t()],
-          updated_at: integer()
+          required(:messages) => [ReqLLM.Message.t()],
+          required(:namespaces) => [String.t()],
+          required(:updated_at) => integer(),
+          # The Lua tools the session defined (absent in records saved before
+          # tools were kept).
+          optional(:tools) => %{String.t() => Epix.Lua.Sandbox.tool()}
         }
 
   @doc "Opens (creating if absent) the CubDB for session `id`, linked to the caller."

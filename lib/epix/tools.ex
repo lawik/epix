@@ -93,22 +93,26 @@ defmodule Epix.Tools do
     "lua_run_tool" => ["name"]
   }
 
-  @doc "Routes a tool call (by name) into the sandbox. Returns `{:ok | :error, text}`."
-  @spec dispatch(String.t(), map(), GenServer.server()) ::
+  @doc """
+  Routes a tool call (by name) into the sandbox. Returns `{:ok | :error, text}`.
+  A Lua run stops as soon as `abort` (the run's `Epix.Abort` token) is cancelled.
+  """
+  @spec dispatch(String.t(), map(), GenServer.server(), Epix.Abort.t() | nil) ::
           {:ok, String.t()} | {:error, String.t()}
-  def dispatch(name, args, sandbox) do
+  def dispatch(name, args, sandbox, abort \\ nil) do
     case Enum.reject(Map.get(@needs, name, []), &is_binary(args[&1])) do
       [] ->
-        route(name, args, sandbox)
+        route(name, args, sandbox, abort)
 
       lacking ->
         {:error, "#{name} needs #{Enum.map_join(lacking, " and ", &"`#{&1}`")} as a string"}
     end
   end
 
-  defp route("lua_eval", %{"code" => code}, sandbox), do: Sandbox.eval(sandbox, code)
+  defp route("lua_eval", %{"code" => code}, sandbox, abort),
+    do: Sandbox.eval(sandbox, code, Sandbox.run_timeout(), abort)
 
-  defp route("lua_define_tool", args, sandbox) do
+  defp route("lua_define_tool", args, sandbox, _abort) do
     case Sandbox.define_tool(
            sandbox,
            args["name"],
@@ -121,11 +125,12 @@ defmodule Epix.Tools do
     end
   end
 
-  defp route("lua_run_tool", args, sandbox) do
-    Sandbox.run_tool(sandbox, args["name"], args["arguments"] || %{})
+  defp route("lua_run_tool", args, sandbox, abort) do
+    arguments = args["arguments"] || %{}
+    Sandbox.run_tool(sandbox, args["name"], arguments, Sandbox.run_timeout(), abort)
   end
 
-  defp route("lua_list_tools", _args, sandbox) do
+  defp route("lua_list_tools", _args, sandbox, _abort) do
     case Sandbox.list_tools(sandbox) do
       [] ->
         {:ok, "No tools defined yet."}
@@ -138,14 +143,14 @@ defmodule Epix.Tools do
     end
   end
 
-  defp route("list_namespaces", _args, sandbox) do
+  defp route("list_namespaces", _args, sandbox, _abort) do
     case Sandbox.namespaces(sandbox) do
       [] -> {:ok, "No namespaces are currently accessible."}
       namespaces -> {:ok, Enum.map_join(namespaces, "\n", &"- #{&1}")}
     end
   end
 
-  defp route(name, _args, _sandbox), do: {:error, "unknown tool: #{name}"}
+  defp route(name, _args, _sandbox, _abort), do: {:error, "unknown tool: #{name}"}
 
   defp tool!(opts) do
     Tool.new!(Keyword.put(opts, :callback, &__MODULE__.stub/1))

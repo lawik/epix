@@ -156,6 +156,114 @@ defmodule Epix.SessionTest do
     fn event -> send(test, {:event, event}) end
   end
 
+  describe "steering a run does not get to" do
+    # A model that tells the test it is running, waits for :go, then answers
+    # with `reply`; each call's messages go to the test too.
+    defp gated_model(test, reply) do
+      fn ctx, _cfg, _rctx ->
+        send(test, {:model_called, ctx.messages})
+
+        receive do
+          :go -> reply
+        end
+      end
+    end
+
+    defp texts(messages), do: for(%{role: :user, content: [%{text: t}]} <- messages, do: t)
+
+    test "is sent ahead of the next run's prompt when the run fails" do
+      session = start(model_fun: gated_model(self(), {:error, :boom}))
+      task = Task.async(fn -> Session.run(session, "first") end)
+      assert_receive {:model_called, _}
+
+      assert :ok = Session.steer(session, "also do this")
+      send(:sys.get_state(session).run.pid, :go)
+      assert Task.await(task) == {:error, :boom}
+      assert Session.status(session).queued == 1
+
+      task = Task.async(fn -> Session.run(session, "second") end)
+      assert_receive {:model_called, messages}
+      assert texts(messages) == ["first", "also do this", "second"]
+      send(:sys.get_state(session).run.pid, :go)
+      Task.await(task)
+      assert Session.status(session).queued == 0
+    end
+
+    test "is kept when the run is cancelled, and dropped by reset" do
+      session = start(model_fun: blocking_model(self()))
+      task = Task.async(fn -> Session.run(session, "first") end)
+      assert_receive :model_running
+
+      :ok = Session.steer(session, "steered")
+      :ok = Session.cancel(session)
+      assert Task.await(task) == {:error, :cancelled}
+      assert Session.status(session).queued == 1
+
+      :ok = Session.reset(session)
+      assert Session.status(session).queued == 0
+    end
+  end
+
+  describe "details: true" do
+    test "returns how the run ended with its text" do
+      session = start(model_fun: instant_model())
+
+      assert Session.run(session, "hi", details: true) ==
+               {:ok, %{text: "done", stop_reason: :stop, steps: 0}}
+
+      assert Session.run(session, "hi") == {:ok, "done"}
+    end
+
+    test "tells a run that hit the step limit from an answer" do
+      call = tool_call("c1", "lua_list_tools", "{}")
+      session = start(model_fun: fn _c, _cfg, _r -> {:ok, tool_turn([call])} end, max_steps: 2)
+
+      assert {:ok, %{stop_reason: :max_steps, steps: 2, text: nil}} =
+               Session.run(session, "loop", details: true)
+    end
+
+    test "leaves errors as they are" do
+      session = start(model_fun: fn _c, _cfg, _r -> {:error, :boom} end)
+      assert Session.run(session, "hi", details: true) == {:error, :boom}
+    end
+  end
+
+  describe "cancel during a Lua run" do
+    defmodule SlowApi do
+      @behaviour Epix.Lua.Api
+
+      @impl true
+      def install(lua, test) do
+        Lua.set!(lua, ["slow", "wait"], fn _args ->
+          send(test, :lua_waiting)
+          Process.sleep(30_000)
+          [true]
+        end)
+      end
+
+      @impl true
+      def docs(_test), do: ""
+    end
+
+    test "stops the Lua run at once instead of waiting for it" do
+      call = tool_call("c1", "lua_eval", ~s<{"code": "return slow.wait()"}>)
+      model = fn _c, _cfg, _r -> {:ok, tool_turn([call])} end
+      session = start(model_fun: model, apis: [{SlowApi, self()}])
+
+      emit = emit_to_test()
+      task = Task.async(fn -> Session.run(session, "wait", emit: emit) end)
+      assert_receive :lua_waiting, 5_000
+
+      cancel = fn -> Session.cancel(session) && Task.await(task, 5_000) end
+      {ms, result} = :timer.tc(cancel, :millisecond)
+      assert result == {:error, :cancelled}
+      assert ms < 1_000
+
+      bodies = for {:tool_result, %{body: body}} <- collect(), do: body
+      assert ["ERROR: Lua run cancelled." <> _] = bodies
+    end
+  end
+
   describe "malformed tool calls" do
     test "arguments that are not a JSON object are reported as such, and nothing runs" do
       bad = tool_call("c1", "lua_eval", ~s({"code": "return 1"))

@@ -67,4 +67,48 @@ defmodule Epix.SessionPersistenceTest do
     assert {:ok, _} = Session.run(session, "hi")
     refute File.dir?(Path.join(sessions, "ghost"))
   end
+
+  test "Lua tools a session defined are defined again when it resumes", %{sessions: sessions} do
+    base = [model_fun: instant_model(), persist: sessions]
+
+    {:ok, first} = Session.start_link([id: "tools"] ++ base)
+    sandbox = Session.sandbox(first)
+    :ok = Epix.Lua.Sandbox.define_tool(sandbox, "double", "doubles n", ["n"], "return n * 2")
+    :ok = Session.save(first)
+    GenServer.stop(first)
+
+    {:ok, resumed} = Session.start_link([id: "tools"] ++ base)
+    sandbox = Session.sandbox(resumed)
+    assert [%{name: "double", params: ["n"]}] = Epix.Lua.Sandbox.list_tools(sandbox)
+    assert Epix.Lua.Sandbox.run_tool(sandbox, "double", %{"n" => 21}) == {:ok, "42"}
+  end
+
+  test "a resumed session gets the system prompt built for this start", %{sessions: sessions} do
+    base = [model_fun: instant_model(), persist: sessions]
+
+    {:ok, first} = Session.start_link([id: "prompt", system_prompt: "old powers"] ++ base)
+    assert {:ok, _} = Session.run(first, "hi")
+    GenServer.stop(first)
+
+    {:ok, resumed} = Session.start_link([id: "prompt", system_prompt: "new powers"] ++ base)
+    assert [system, %{role: :user}, %{role: :assistant}] = Session.context(resumed).messages
+    assert %{role: :system, content: [%{text: "new powers"}]} = system
+  end
+
+  test "a record saved before tools were kept still resumes", %{sessions: sessions} do
+    {:ok, db} = Epix.SessionStore.open(sessions, "old")
+
+    :ok =
+      Epix.SessionStore.save(db, %{
+        messages: [ReqLLM.Context.system("s"), ReqLLM.Context.user("hi")],
+        namespaces: [],
+        updated_at: 0
+      })
+
+    GenServer.stop(db)
+
+    {:ok, resumed} = Session.start_link(model_fun: instant_model(), id: "old", persist: sessions)
+    assert Enum.map(Session.context(resumed).messages, & &1.role) == [:system, :user]
+    assert Epix.Lua.Sandbox.list_tools(Session.sandbox(resumed)) == []
+  end
 end

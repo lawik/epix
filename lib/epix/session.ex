@@ -98,8 +98,16 @@ defmodule Epix.Session do
   Options: `:emit` (`Epix.Event.emit`) plus any `Epix.Runner` hook options. The
   Session owns the `:abort`/`:steering` machinery, so those are driven via
   `cancel/1`/`steer/2`, not options.
+
+  With `details: true` a successful run returns `{:ok, %{text: text, stop_reason:
+  reason, steps: n}}`, so a caller can tell an answer (`:stop`) from a run that hit
+  the step limit (`:max_steps`), a terminal tool (`:terminal_tool`) or the output
+  limit (`:length`).
   """
-  @spec run(t(), String.t(), keyword()) :: Loop.result() | {:error, :busy}
+  @spec run(t(), String.t(), keyword()) ::
+          Loop.result()
+          | {:ok, %{text: String.t() | nil, stop_reason: atom() | nil, steps: non_neg_integer()}}
+          | {:error, :busy}
   def run(session, prompt, opts \\ []),
     do: GenServer.call(session, {:run, prompt, opts}, :infinity)
 
@@ -107,7 +115,11 @@ defmodule Epix.Session do
   @spec cancel(t()) :: :ok | {:error, :idle}
   def cancel(session), do: GenServer.call(session, :cancel)
 
-  @doc "Injects a user message into the in-flight run before its next model call."
+  @doc """
+  Injects a user message into the in-flight run before its next model call. One
+  the run does not get to (it ended first, or failed or was cancelled) is kept and
+  sent ahead of the next run's prompt.
+  """
   @spec steer(t(), String.t()) :: :ok | {:error, :idle}
   def steer(session, message), do: GenServer.call(session, {:steer, message})
 
@@ -140,7 +152,8 @@ defmodule Epix.Session do
           running: boolean(),
           model: term(),
           namespaces: [String.t()],
-          messages: non_neg_integer()
+          messages: non_neg_integer(),
+          queued: non_neg_integer()
         }
   def status(session), do: GenServer.call(session, :status)
 
@@ -191,7 +204,9 @@ defmodule Epix.Session do
       # the backend/sandbox effects, making the orchestration testable offline.
       model_fun: opts[:model_fun],
       tool_fun: opts[:tool_fun],
-      run: nil
+      run: nil,
+      # Steering a run did not get to, sent ahead of the next run's prompt.
+      queued: []
     }
 
     {:ok, state}
@@ -245,8 +260,10 @@ defmodule Epix.Session do
   end
 
   # A new session starts with just the system prompt. A persisted one is resumed
-  # from its own backend: its saved conversation is restored and its granted
-  # namespaces re-applied (the kv data those namespaces hold persists separately).
+  # from its own backend: its saved conversation is restored, its granted
+  # namespaces re-applied (the kv data those namespaces hold persists separately)
+  # and the Lua tools it defined defined again. The system prompt is the one built
+  # for this start, since it describes the capabilities the session now has.
   defp restore_or_new(nil, _sandbox, system), do: Context.new([Context.system(system)])
 
   defp restore_or_new(db, sandbox, system) do
@@ -256,7 +273,19 @@ defmodule Epix.Session do
 
       record ->
         if record.namespaces != [], do: Sandbox.set_namespaces(sandbox, record.namespaces)
-        Context.new(record.messages)
+        restore_tools(sandbox, Map.get(record, :tools, %{}))
+        Context.new(with_system(record.messages, system))
+    end
+  end
+
+  defp with_system([%{role: :system} | rest], system), do: [Context.system(system) | rest]
+  defp with_system(messages, system), do: [Context.system(system) | messages]
+
+  defp restore_tools(_sandbox, tools) when map_size(tools) == 0, do: :ok
+
+  defp restore_tools(sandbox, tools) do
+    with {:error, names} <- Sandbox.put_tools(sandbox, tools) do
+      Logger.warning("Epix.Session: saved Lua tools no longer compile: #{Enum.join(names, ", ")}")
     end
   end
 
@@ -294,6 +323,7 @@ defmodule Epix.Session do
     SessionStore.save(db, %{
       messages: context.messages,
       namespaces: Sandbox.namespaces(sandbox),
+      tools: Sandbox.tools(sandbox),
       updated_at: System.os_time(:second)
     })
   end
@@ -304,7 +334,10 @@ defmodule Epix.Session do
   end
 
   def handle_call({:run, prompt, opts}, from, %{config: config} = state) do
-    loop_state = Loop.init(Context.append(state.context, Context.user(prompt)), config)
+    context =
+      Enum.reduce(state.queued ++ [prompt], state.context, &Context.append(&2, Context.user(&1)))
+
+    loop_state = Loop.init(context, config)
     abort = Abort.new()
     {:ok, steer} = Agent.start_link(fn -> [] end)
     session = self()
@@ -316,10 +349,12 @@ defmodule Epix.Session do
     {pid, ref} =
       spawn_monitor(fn ->
         {result, final} = safe_run(loop_state, model_fun, tool_fun, run_opts)
-        send(session, {:run_done, result, final.context})
+        send(session, {:run_done, result, final})
       end)
 
-    {:noreply, %{state | run: %{from: from, pid: pid, ref: ref, abort: abort, steer: steer}}}
+    details = Keyword.get(opts, :details, false)
+    run = %{from: from, pid: pid, ref: ref, abort: abort, steer: steer, details: details}
+    {:noreply, %{state | run: run, queued: []}}
   end
 
   def handle_call(:cancel, _from, %{run: nil} = state), do: {:reply, {:error, :idle}, state}
@@ -357,7 +392,7 @@ defmodule Epix.Session do
 
   def handle_call(:reset, _from, state) do
     [system | _rest] = state.context.messages
-    state = %{state | context: Context.new([system])}
+    state = %{state | context: Context.new([system]), queued: []}
     persist(state)
     {:reply, :ok, state}
   end
@@ -374,30 +409,44 @@ defmodule Epix.Session do
       running: state.run != nil,
       model: model_id(state.config.model),
       namespaces: Sandbox.namespaces(state.sandbox),
-      messages: length(state.context.messages)
+      messages: length(state.context.messages),
+      queued: length(state.queued)
     }
 
     {:reply, status, state}
   end
 
   @impl true
-  def handle_info({:run_done, result, context}, %{run: run} = state) when run != nil do
-    GenServer.reply(run.from, result)
+  def handle_info({:run_done, result, final}, %{run: run} = state) when run != nil do
+    leftover = take_steering(run)
+    GenServer.reply(run.from, reply(result, final, run.details))
     Process.demonitor(run.ref, [:flush])
-    Agent.stop(run.steer)
-    state = %{state | context: context, run: nil}
+    state = %{state | context: final.context, run: nil, queued: state.queued ++ leftover}
     persist(state)
     {:noreply, state}
   end
 
   # The run process crashed before reporting (safe_run should prevent this).
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{run: %{ref: ref} = run} = state) do
+    leftover = take_steering(run)
     GenServer.reply(run.from, {:error, {:run_crashed, reason}})
-    Agent.stop(run.steer)
-    {:noreply, %{state | run: nil}}
+    {:noreply, %{state | run: nil, queued: state.queued ++ leftover}}
   end
 
   def handle_info(_message, state), do: {:noreply, state}
+
+  # Steering accepted after the run's last look at it (or by a run that failed or
+  # was cancelled, which stops looking) is kept for the next run, not dropped.
+  defp take_steering(run) do
+    leftover = Agent.get(run.steer, & &1)
+    Agent.stop(run.steer)
+    leftover
+  end
+
+  defp reply({:ok, text}, final, true),
+    do: {:ok, %{text: text, stop_reason: final.stop_reason, steps: final.step}}
+
+  defp reply(result, _final, _details), do: result
 
   # The Session owns abort + steering so cancel/2 and steer/2 work; the caller's
   # other hook options pass through.
@@ -455,7 +504,7 @@ defmodule Epix.Session do
     # visible even if the code errors or hangs.
     if code, do: rctx.emit.({:lua_call, %{tool: name, code: code}})
 
-    result = Tools.dispatch(name, args, sandbox)
+    result = Tools.dispatch(name, args, sandbox, rctx.abort)
 
     body =
       case result do

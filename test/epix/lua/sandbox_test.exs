@@ -197,6 +197,19 @@ defmodule Epix.Lua.SandboxTest do
       assert {:ok, "true"} = Sandbox.eval(s, ~s{return fs.read("ns", "a.txt") == nil})
     end
 
+    test "a cancelled abort token stops the run at once" do
+      {:ok, s} = Sandbox.start_link(apis: [{SlowApi, 5_000}])
+      abort = Epix.Abort.new()
+      spawn(fn -> Process.sleep(50) && Epix.Abort.cancel(abort) end)
+
+      {ms, result} =
+        :timer.tc(fn -> Sandbox.eval(s, "return slow.wait()", 10_000, abort) end, :millisecond)
+
+      assert {:error, "Lua run cancelled." <> _} = result
+      assert ms < 1_000
+      assert {:ok, "1"} = Sandbox.eval(s, "return 1", 1_000, Epix.Abort.new())
+    end
+
     test "a run that exits is reported, and the sandbox keeps serving" do
       {:ok, s} = Sandbox.start_link(apis: [{ExitingApi, nil}])
 
