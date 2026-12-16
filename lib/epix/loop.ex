@@ -49,6 +49,7 @@ defmodule Epix.Loop do
   @spec apply_turn(State.t(), Turn.t()) :: State.t()
   def apply_turn(%State{} = state, %Turn{} = turn) do
     context = Context.append(state.context, turn.message)
+    state = put_baseline(state, turn.usage, length(context.messages))
 
     cond do
       turn.tool_calls == [] ->
@@ -140,8 +141,32 @@ defmodule Epix.Loop do
   @doc "Replaces the conversation messages (used by compaction)."
   @spec replace_context(State.t(), [ReqLLM.Message.t()]) :: State.t()
   def replace_context(%State{} = state, messages) when is_list(messages) do
-    %{state | context: %{state.context | messages: messages}}
+    %{state | context: %{state.context | messages: messages}, baseline: nil}
   end
+
+  @doc """
+  The size of the context in tokens, as best known: the provider's own count
+  from the last model call (its input plus the reply), plus an estimate for the
+  messages added since. Without a count, the estimate for all of it.
+  """
+  @spec context_tokens(State.t()) :: non_neg_integer()
+  def context_tokens(%State{baseline: %{tokens: tokens, messages: count}, context: context})
+      when length(context.messages) >= count do
+    tokens + estimate_tokens(Enum.drop(context.messages, count))
+  end
+
+  def context_tokens(%State{context: context}), do: estimate_tokens(context.messages)
+
+  defp put_baseline(state, usage, count) when is_map(usage) do
+    input = Map.get(usage, :input_tokens) || Map.get(usage, :prompt_tokens)
+    output = Map.get(usage, :output_tokens) || Map.get(usage, :completion_tokens) || 0
+
+    if is_integer(input) and input > 0 and is_integer(output),
+      do: %{state | baseline: %{tokens: input + output, messages: count}},
+      else: state
+  end
+
+  defp put_baseline(state, _usage, _count), do: state
 
   @doc """
   Rough token estimate for a message list (~4 chars/token over text content).

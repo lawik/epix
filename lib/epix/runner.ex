@@ -172,12 +172,11 @@ defmodule Epix.Runner do
     end
   end
 
-  # Proactive compaction: shrink the context before a model call when the
-  # estimated size crosses the configured fraction of the context window.
+  # Proactive compaction: shrink the context before a model call when its size
+  # (the provider's last count where there is one) crosses the configured share
+  # of what the window leaves after the reply (`Config.compaction_limit/1`).
   defp maybe_compact(state, %Run{} = run) do
-    limit = trunc(state.config.context_window * state.config.compaction_threshold)
-
-    if Loop.estimate_tokens(state.context.messages) > limit do
+    if Loop.context_tokens(state) > Loop.Config.compaction_limit(state.config) do
       compact(state, run, :threshold)
     else
       state

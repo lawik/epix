@@ -63,4 +63,100 @@ defmodule Epix.CompactionTest do
     compaction = Compaction.strategy(fn _old -> {:ok, "S"} end)
     assert {:ok, _} = compaction.([sys(), user("u1"), asst("a1"), user("u2")])
   end
+
+  describe "keep_tokens" do
+    # About 100 estimated tokens each.
+    defp big(role),
+      do: %Message{role: role, content: [%{type: :text, text: String.duplicate("x", 400)}]}
+
+    defp big_call do
+      call = %ReqLLM.ToolCall{id: "c", type: "function", function: %{name: "t", arguments: "{}"}}
+
+      %Message{
+        role: :assistant,
+        content: [%{type: :text, text: String.duplicate("y", 400)}],
+        tool_calls: [call]
+      }
+    end
+
+    test "cuts inside a long single-prompt run, keeping the prompt verbatim" do
+      # One prompt, then many tool rounds: split_at_last_user could not shrink it.
+      rounds = Enum.flat_map(1..5, fn _ -> [big_call(), tool_result()] end)
+      messages = [sys(), user("do the thing") | rounds]
+      summarizer = fn old -> {:ok, "WORK of #{length(old)}"} end
+
+      assert {:ok, [_sys, summary | recent]} =
+               Compaction.compact(messages, summarizer, keep_tokens: 250)
+
+      # Recent starts at an assistant message, with its tool result kept.
+      assert Enum.map(recent, & &1.role) == [:assistant, :tool, :assistant, :tool]
+      assert text(summary) =~ "including the work so far on the current request"
+      assert text(summary) =~ "WORK of 7"
+      assert String.ends_with?(text(summary), "[The current request]\ndo the thing")
+    end
+
+    test "a cut before the last user message keeps it where it is" do
+      messages = [sys(), big(:user), big(:assistant), user("now this")]
+      summarizer = fn old -> {:ok, "S#{length(old)}"} end
+
+      assert {:ok, [_sys, summary, current]} =
+               Compaction.compact(messages, summarizer, keep_tokens: 50)
+
+      assert text(summary) == "[Summary of earlier conversation]\nS2"
+      assert text(current) == "now this"
+    end
+
+    test "never cuts at a tool result" do
+      messages = [sys(), user("go"), big_call(), tool_result(), tool_result()]
+      summarizer = fn old -> {:ok, "S#{length(old)}"} end
+
+      assert {:ok, [_sys, _summary | recent]} =
+               Compaction.compact(messages, summarizer, keep_tokens: 1)
+
+      assert hd(recent).role == :assistant
+    end
+
+    test "with nothing before the first boundary there is nothing to summarize" do
+      summarizer = fn _old -> flunk("nothing to summarize") end
+
+      assert Compaction.compact([sys(), user("only")], summarizer, keep_tokens: 1) ==
+               {:ok, [sys(), user("only")]}
+    end
+  end
+
+  describe "serialize/1" do
+    test "writes each message with its role, and tool calls as name(arguments)" do
+      call = %ReqLLM.ToolCall{
+        id: "c",
+        type: "function",
+        function: %{name: "lua_eval", arguments: ~s<{"code":"return 1"}>}
+      }
+
+      messages = [
+        user("hi"),
+        %Message{role: :assistant, content: [%{type: :text, text: "on it"}], tool_calls: [call]},
+        tool_result(),
+        asst("done")
+      ]
+
+      assert Compaction.serialize(messages) ==
+               Enum.join(
+                 [
+                   "User: hi",
+                   "Assistant: on it",
+                   ~s<Assistant called lua_eval({"code":"return 1"})>,
+                   "Tool result: r",
+                   "Assistant: done"
+                 ],
+                 "\n\n"
+               )
+    end
+
+    test "cuts long parts to 2000 characters" do
+      long = String.duplicate("z", 5_000)
+      text = Compaction.serialize([%Message{role: :tool, content: [%{type: :text, text: long}]}])
+      assert String.length(text) < 2_100
+      assert String.ends_with?(text, " …[cut]")
+    end
+  end
 end

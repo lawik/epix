@@ -26,7 +26,11 @@ defmodule Epix.Loop.State do
     result: nil,
     error: nil,
     stop_reason: nil,
-    follow_ups: 0
+    follow_ups: 0,
+    # The provider's count of the context after the last model call:
+    # %{tokens: n, messages: count}. nil until a call reports usage, and after
+    # the context is replaced (compaction).
+    baseline: nil
   ]
 
   @type phase :: :model | :tools | :done
@@ -40,6 +44,7 @@ defmodule Epix.Loop.State do
           result: String.t() | nil,
           error: term() | nil,
           stop_reason: atom() | nil,
-          follow_ups: non_neg_integer()
+          follow_ups: non_neg_integer(),
+          baseline: %{tokens: non_neg_integer(), messages: non_neg_integer()} | nil
         }
 end

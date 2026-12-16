@@ -542,45 +542,51 @@ defmodule Epix.Session do
   # summarizer injected. The summary runs through the same backend as the agent
   # (via model_fun), so a non-req_llm backend summarizes with its own model too.
   defp compaction_fun(model_fun, config, abort) do
-    Compaction.strategy(fn old -> summarize(model_fun, config, abort, old) end)
+    Compaction.strategy(fn old -> summarize(model_fun, config, abort, old) end,
+      keep_tokens: Config.compaction_keep_tokens(config)
+    )
   end
 
+  # The summary gets its own output budget (Config.summary_max_tokens/1), and one
+  # cut off by it, or empty, fails the compaction rather than replacing history
+  # with half a summary: the runner then keeps the context as it was.
   defp summarize(model_fun, config, abort, messages) do
+    summary_tokens = Config.summary_max_tokens(config)
+
     transcript =
       messages
-      |> Enum.map_join("\n", fn m -> "#{m.role}: #{message_text(m)}" end)
-      |> cap_transcript()
+      |> Compaction.serialize()
+      |> cap_transcript(transcript_chars(config, summary_tokens))
 
     prompt =
       "Summarize this conversation transcript concisely, preserving key facts, " <>
-        "decisions, tool results, and open tasks:\n\n" <> transcript
+        "decisions, tool calls and their results, and open tasks:\n\n" <> transcript
 
     ctx = %Ctx{emit: Event.noop(), abort: abort}
+    summary_config = %{config | tools: [], max_tokens: summary_tokens}
 
-    case model_fun.(Context.new([Context.user(prompt)]), %{config | tools: []}, ctx) do
-      {:ok, turn} -> {:ok, turn.text || ""}
+    case model_fun.(Context.new([Context.user(prompt)]), summary_config, ctx) do
+      {:ok, %{finish_reason: :length}} -> {:error, :summary_truncated}
+      {:ok, %{text: text}} when is_binary(text) and text != "" -> {:ok, text}
+      {:ok, _turn} -> {:error, :empty_summary}
       {:error, reason} -> {:error, reason}
     end
   end
 
-  # Keep the summarizer prompt bounded so compaction's own model call (which runs
-  # precisely because the context is large) cannot itself overflow the window.
-  defp cap_transcript(text, max_chars \\ 12_000) do
+  # The summarizer's request must itself fit the window it is making room in:
+  # what the summary and the instructions leave, at a conservative 3 characters
+  # per token.
+  defp transcript_chars(config, summary_tokens),
+    do: max((config.context_window - summary_tokens - 500) * 3, 2_000)
+
+  # Keeps the most recent part of a transcript too long for the summarizer.
+  defp cap_transcript(text, max_chars) do
     if String.length(text) > max_chars do
       "...(earlier content elided)...\n" <> String.slice(text, -max_chars, max_chars)
     else
       text
     end
   end
-
-  defp message_text(%{content: content}) when is_list(content) do
-    Enum.map_join(content, " ", fn
-      %{text: text} when is_binary(text) -> text
-      _ -> ""
-    end)
-  end
-
-  defp message_text(_message), do: ""
 
   @doc false
   # Tool arguments arrive as a JSON string (a backend may hand over a map). No

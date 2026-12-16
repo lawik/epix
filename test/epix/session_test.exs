@@ -342,21 +342,28 @@ defmodule Epix.SessionTest do
         end
       end
 
-      session = start(model_fun: model_fun, context_window: 400, compaction_threshold: 0.5)
+      session =
+        start(
+          model_fun: model_fun,
+          context_window: 2_000,
+          max_tokens: 100,
+          compaction_threshold: 0.5
+        )
 
       assert {:ok, "done"} = Session.run(session, String.duplicate("a", 2_000))
       assert_receive {:model_saw, [:system, :user]}
 
       assert {:ok, "done"} = Session.run(session, "next", emit: emit_to_test())
 
-      # The summarizer sees the older turn as a transcript...
+      # The summarizer sees the older messages as a transcript...
       assert_receive {:summarize, prompt}
       assert prompt =~ "Summarize this conversation"
-      assert prompt =~ "user: aaaa"
-      assert prompt =~ "assistant: done"
+      assert prompt =~ "User: aaaa"
+      refute prompt =~ "next"
 
-      # ...and the model then gets the summary in place of that turn.
-      assert_receive {:model_saw, [:system, :user, :user]}
+      # ...and the model then gets the summary in their place, with the recent
+      # messages that fit compaction_keep_tokens kept as they were.
+      assert_receive {:model_saw, [:system, :user, :assistant, :user]}
       assert {:compaction, %{reason: :threshold}} = List.keyfind(collect(), :compaction, 0)
 
       [_system, summary | _] = Session.context(session).messages
@@ -365,7 +372,7 @@ defmodule Epix.SessionTest do
                summary.content
     end
 
-    test "a huge transcript is capped before it reaches the summarizer" do
+    test "a huge transcript is cut down before it reaches the summarizer" do
       test = self()
 
       model_fun = fn context, cfg, _rctx ->
@@ -383,8 +390,40 @@ defmodule Epix.SessionTest do
       assert {:ok, "done"} = Session.run(session, "next")
 
       assert_receive {:summarize, prompt}
-      assert prompt =~ "...(earlier content elided)..."
-      assert String.length(prompt) < 13_000
+      assert prompt =~ "…[cut]"
+      assert String.length(prompt) < 3_000
+    end
+
+    test "a summary cut off at its output limit is not used" do
+      model_fun = fn _context, cfg, _rctx ->
+        if cfg.tools == [],
+          do: {:ok, %{done_turn() | text: "half a summ", finish_reason: :length}},
+          else: {:ok, done_turn()}
+      end
+
+      session = start(model_fun: model_fun, context_window: 400, compaction_threshold: 0.5)
+      assert {:ok, "done"} = Session.run(session, String.duplicate("a", 2_000))
+      assert {:ok, "done"} = Session.run(session, "next", emit: emit_to_test())
+
+      refute List.keyfind(collect(), :compaction, 0)
+      roles = Enum.map(Session.context(session).messages, & &1.role)
+      assert roles == [:system, :user, :assistant, :user, :assistant]
+    end
+
+    test "the summary gets its own output budget and no tools" do
+      test = self()
+
+      model_fun = fn _context, cfg, _rctx ->
+        if cfg.tools == [], do: send(test, {:summary_budget, cfg.max_tokens})
+        {:ok, %{done_turn() | text: "summary"}}
+      end
+
+      session =
+        start(model_fun: model_fun, context_window: 32_000, compaction_threshold: 0.01)
+
+      assert {:ok, _} = Session.run(session, String.duplicate("a", 2_000))
+      assert {:ok, _} = Session.run(session, "next")
+      assert_receive {:summary_budget, 4_000}
     end
 
     test "a failing summarizer leaves the context as it was and the run goes on" do

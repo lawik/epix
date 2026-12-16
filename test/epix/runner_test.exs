@@ -207,6 +207,28 @@ defmodule Epix.RunnerTest do
     end
   end
 
+  describe "the compaction trigger" do
+    test "uses the provider's token count, which an estimate can undercount" do
+      {compaction, compactions} = recording_compaction()
+
+      # The context is tiny by estimate, but the provider says 9_000 tokens.
+      heavy = %{done("first") | usage: %{input_tokens: 8_990, output_tokens: 10}}
+      {model, _sent} = scripted([{:ok, heavy}, {:ok, done("second")}])
+
+      state = init_state(context_window: 10_000, max_tokens: 1_000, compaction_threshold: 0.9)
+      follow_up = fn -> ["more"] end
+
+      {result, _final} =
+        Runner.run(state, model, fn _c, _r -> "" end,
+          compaction: compaction,
+          follow_up: follow_up
+        )
+
+      assert {:ok, _} = result
+      assert compactions.() >= 1
+    end
+  end
+
   describe "transient provider errors" do
     defp fast(opts \\ []),
       do: init_state(Keyword.merge([retry_base_delay: 1, retry_max_delay: 1_000], opts))

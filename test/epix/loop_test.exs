@@ -227,6 +227,53 @@ defmodule Epix.LoopTest do
 
   defp part_text(message), do: Enum.map_join(message.content, "", & &1.text)
 
+  describe "context_tokens/1" do
+    test "is the estimate until a model call reports usage" do
+      state = init_state()
+      assert Loop.context_tokens(state) == Loop.estimate_tokens(state.context.messages)
+    end
+
+    test "is the provider's count plus an estimate for what came after it" do
+      turn = %Turn{
+        message: assistant_msg(),
+        text: "ok",
+        finish_reason: :stop,
+        usage: %{input_tokens: 900, output_tokens: 100}
+      }
+
+      state = Loop.apply_turn(init_state(), turn)
+      assert Loop.context_tokens(state) == 1_000
+
+      state = Loop.inject_user(state, [String.duplicate("w", 400)])
+      assert Loop.context_tokens(state) == 1_100
+    end
+
+    test "falls back to the estimate once the context is replaced" do
+      turn = %Turn{message: assistant_msg(), text: "ok", usage: %{input_tokens: 900}}
+      state = init_state() |> Loop.apply_turn(turn) |> Loop.replace_context([Context.user("x")])
+
+      assert state.baseline == nil
+      assert Loop.context_tokens(state) == Loop.estimate_tokens(state.context.messages)
+    end
+  end
+
+  describe "Config compaction helpers" do
+    test "the limit leaves room for the reply" do
+      config = %Config{context_window: 10_000, max_tokens: 2_000, compaction_threshold: 0.5}
+      assert Config.compaction_limit(config) == 4_000
+      assert Config.compaction_limit(%{config | max_tokens: 20_000}) == 0
+    end
+
+    test "summary budget and kept tokens derive from the window unless set" do
+      config = %Config{context_window: 128_000, max_tokens: 1_024}
+      assert Config.summary_max_tokens(config) == 4_096
+      assert Config.summary_max_tokens(%{config | context_window: 4_096}) == 1_024
+      assert Config.summary_max_tokens(%{config | summary_max_tokens: 77}) == 77
+      assert Config.compaction_keep_tokens(config) == 25_600
+      assert Config.compaction_keep_tokens(%{config | compaction_keep_tokens: 9}) == 9
+    end
+  end
+
   describe "Runner.run/4 with fakes" do
     test "runs a tool then returns the final answer" do
       call = tool_call("c1", "lua_eval", ~s({"code":"return 2+2"}))
