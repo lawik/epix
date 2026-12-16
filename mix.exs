@@ -14,7 +14,9 @@ defmodule Epix.MixProject do
       docs: docs(),
       package: package(),
       aliases: aliases(),
-      dialyzer: dialyzer()
+      dialyzer: dialyzer(),
+      # Scripts tests run as other processes (a fake MCP server), not test files.
+      test_ignore_filters: [&String.starts_with?(&1, "test/fixtures/")]
     ]
   end
 
