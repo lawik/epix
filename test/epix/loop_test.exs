@@ -137,6 +137,70 @@ defmodule Epix.LoopTest do
       assert {:halt, {:ok, "ok"}, _} = Loop.next(done)
     end
 
+    test "tool calls from a turn cut off at max_tokens are answered, not run" do
+      call = tool_call("c1", "lua_eval", ~s({"code":"local t = {}\\nfor i = 1, 10 do"}))
+
+      turn = %Turn{
+        message: assistant_with_call(call),
+        tool_calls: [call],
+        text: nil,
+        finish_reason: :length
+      }
+
+      state = Loop.apply_turn(init_state(), turn)
+
+      # Straight back to the model, one step spent, nothing pending.
+      assert {:call_model, ^state} = Loop.next(state)
+      assert state.step == 1
+      assert state.pending_calls == []
+      assert state.stop_reason == :length
+      assert [assistant, answer] = Enum.take(state.context.messages, -2)
+      assert assistant == turn.message
+      assert %{role: :tool, tool_call_id: "c1"} = answer
+      assert part_text(answer) =~ "output token limit"
+    end
+
+    test "a tool result over max_tool_result_bytes is clipped to its head and tail" do
+      call = tool_call("c1", "lua_eval", "{}")
+      state = %{init_state(max_tool_result_bytes: 100) | phase: :tools, pending_calls: [call]}
+      body = String.duplicate("h", 200) <> "middle" <> String.duplicate("é", 100) <> "END"
+
+      state = Loop.apply_tool_results(state, [%{id: "c1", body: body}])
+      text = state.context.messages |> List.last() |> part_text()
+
+      assert String.valid?(text)
+      assert String.starts_with?(text, String.duplicate("h", 75))
+      assert String.ends_with?(text, "END")
+      refute text =~ "middle"
+
+      assert text =~
+               ~r/\[\.\.\. \d+ bytes omitted: the result was 409 bytes, over the 100-byte limit/
+    end
+
+    test "a result within max_tool_result_bytes is kept whole" do
+      call = tool_call("c1", "lua_eval", "{}")
+      state = %{init_state(max_tool_result_bytes: 10) | phase: :tools, pending_calls: [call]}
+
+      state = Loop.apply_tool_results(state, [%{id: "c1", body: "0123456789"}])
+      assert part_text(List.last(state.context.messages)) == "0123456789"
+    end
+
+    test "a terminal tool's result is its whole body, even when the context gets it clipped" do
+      call = tool_call("c1", "decide", "{}")
+      body = String.duplicate("x", 50)
+
+      state =
+        %{
+          init_state(max_tool_result_bytes: 20, terminal_tools: :all)
+          | phase: :tools,
+            pending_calls: [call]
+        }
+        |> Loop.apply_tool_results([%{id: "c1", body: body}])
+
+      assert Loop.result(state) == {:ok, body}
+      assert part_text(List.last(state.context.messages)) =~ "bytes omitted"
+    end
+
     test "hitting max_steps halts with the turn's text and keeps the unrun calls" do
       call = tool_call("c1", "lua_eval", "{}")
 
@@ -356,6 +420,30 @@ defmodule Epix.LoopTest do
 
       {result, _final} = Runner.run(init_state(), model, fn _c, _r -> "" end, abort: abort)
       assert result == {:error, :cancelled}
+    end
+
+    test "a cancel that lands as the model asks for tools answers the calls it skips" do
+      abort = Abort.new()
+      call = tool_call("c1", "lua_eval", ~s({"code":"return 1"}))
+
+      # The cancel arrives after the model's last chunk, before any tool starts.
+      model = fn _ctx, _cfg, rctx ->
+        Abort.cancel(rctx.abort)
+
+        {:ok,
+         %Turn{message: assistant_with_call(call), tool_calls: [call], finish_reason: :tool_calls}}
+      end
+
+      tool = fn _c, _r -> flunk("no tool runs after a cancel") end
+      {result, final} = Runner.run(init_state(), model, tool, abort: abort)
+
+      assert result == {:error, :cancelled}
+      assert final.pending_calls == []
+      # The call is answered, so the session's next run is not rejected by the provider.
+      assert [%{role: :assistant}, %{role: :tool, tool_call_id: "c1"} = answer] =
+               Enum.take(final.context.messages, -2)
+
+      assert part_text(answer) == "Tool not run: cancelled"
     end
   end
 

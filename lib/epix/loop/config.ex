@@ -21,7 +21,8 @@ defmodule Epix.Loop.Config do
             compaction_threshold: 0.8,
             tool_execution: :parallel,
             max_tool_concurrency: 8,
-            max_follow_ups: 8
+            max_follow_ups: 8,
+            max_tool_result_bytes: 50_000
 
   @type t :: %__MODULE__{
           model: struct() | nil,
@@ -36,6 +37,7 @@ defmodule Epix.Loop.Config do
           compaction_threshold: float(),
           tool_execution: :parallel | :sequential,
           max_tool_concurrency: pos_integer(),
-          max_follow_ups: non_neg_integer()
+          max_follow_ups: non_neg_integer(),
+          max_tool_result_bytes: pos_integer()
         }
 end

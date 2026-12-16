@@ -41,6 +41,10 @@ defmodule Epix.Loop do
   def next(%State{phase: :tools, pending_calls: calls} = state), do: {:run_tools, calls, state}
   def next(%State{phase: :done} = state), do: {:halt, result(state), state}
 
+  @truncated "Tool not run: the response hit the output token limit (max_tokens), so " <>
+               "its arguments may be cut off. Re-issue the call with complete arguments, " <>
+               "or split the work into smaller calls."
+
   @doc "Folds a completed model turn into the state."
   @spec apply_turn(State.t(), Turn.t()) :: State.t()
   def apply_turn(%State{} = state, %Turn{} = turn) do
@@ -66,6 +70,19 @@ defmodule Epix.Loop do
             stop_reason: :max_steps
         }
 
+      # Output cut off at max_tokens may have cut the calls' arguments too, and a
+      # partial argument can still parse (a Lua script missing its tail). None is
+      # run; each is answered so the model re-issues it whole. Counts as a step, so
+      # a model that keeps overrunning its budget still hits max_steps.
+      turn.finish_reason == :length ->
+        %{
+          state
+          | context: answer_skipped(context, turn.tool_calls, @truncated),
+            phase: :model,
+            step: state.step + 1,
+            stop_reason: :length
+        }
+
       true ->
         %{
           state
@@ -80,9 +97,9 @@ defmodule Epix.Loop do
   # Providers reject a conversation where a tool call has no result, so calls the
   # step limit kept from running are answered too. Otherwise the next run in the
   # same session would fail.
-  defp answer_skipped(context, calls) do
+  defp answer_skipped(context, calls, reason \\ "Tool not run: step limit reached") do
     Enum.reduce(calls, context, fn call, ctx ->
-      Context.append(ctx, Context.tool_result(call.id, "Tool not run: step limit reached"))
+      Context.append(ctx, Context.tool_result(call.id, reason))
     end)
   end
 
@@ -92,8 +109,18 @@ defmodule Epix.Loop do
     %{state | phase: :done, error: reason}
   end
 
-  @doc "Terminates the run as cancelled. Result becomes `{:error, :cancelled}`."
+  @doc """
+  Terminates the run as cancelled. Result becomes `{:error, :cancelled}`.
+
+  Calls the model asked for that had not started running are answered as
+  cancelled, so the conversation stays valid for the session's next run.
+  """
   @spec cancel(State.t()) :: State.t()
+  def cancel(%State{phase: :tools, pending_calls: calls} = state) do
+    context = answer_skipped(state.context, calls, "Tool not run: cancelled")
+    apply_error(%{state | context: context, pending_calls: []}, :cancelled)
+  end
+
   def cancel(%State{} = state), do: apply_error(state, :cancelled)
 
   @doc """
@@ -158,6 +185,10 @@ defmodule Epix.Loop do
   If one of the calls was to a terminal tool (`config.terminal_tools`, a list of
   names or `:all`), the run is done and its body is the result: the model is not
   called again. One that did not run does not end the run, so the model can react.
+
+  A body over `config.max_tool_result_bytes` enters the context clipped to its
+  head and tail around a note that says what was left out; a terminal tool's
+  result is still its whole body.
   """
   @spec apply_tool_results(State.t(), [
           %{
@@ -167,9 +198,11 @@ defmodule Epix.Loop do
           }
         ]) :: State.t()
   def apply_tool_results(%State{} = state, results) when is_list(results) do
+    limit = state.config.max_tool_result_bytes
+
     context =
       Enum.reduce(results, state.context, fn %{id: id, body: body}, ctx ->
-        Context.append(ctx, Context.tool_result(id, body))
+        Context.append(ctx, Context.tool_result(id, clip(body, limit)))
       end)
 
     next = %{state | context: context, phase: :model, pending_calls: [], step: state.step + 1}
@@ -185,6 +218,33 @@ defmodule Epix.Loop do
   defp terminal_result(%State{config: config, pending_calls: calls}, results) do
     terminal = for c <- calls, terminal?(c.function.name, config.terminal_tools), do: c.id
     Enum.find_value(results, &if(&1.id in terminal and Map.get(&1, :ran, true), do: &1.body))
+  end
+
+  # A single huge result (a Lua script returning a whole file or table) would
+  # otherwise fill the context window in one step. The head usually says what the
+  # value is and the tail how it ends (errors and summaries come last), so both
+  # are kept, cut on UTF-8 boundaries.
+  defp clip(body, limit) when byte_size(body) <= limit, do: body
+
+  defp clip(body, limit) do
+    head = utf8_prefix(body, div(limit * 3, 4))
+    tail = utf8_suffix(body, div(limit, 4))
+    omitted = byte_size(body) - byte_size(head) - byte_size(tail)
+
+    head <>
+      "\n[... #{omitted} bytes omitted: the result was #{byte_size(body)} bytes, over the " <>
+      "#{limit}-byte limit. Return less, such as a slice, a count or a summary, or save " <>
+      "it with kv or fs and read it back in parts ...]\n" <> tail
+  end
+
+  defp utf8_prefix(binary, size) do
+    prefix = binary_part(binary, 0, size)
+    if String.valid?(prefix) or size == 0, do: prefix, else: utf8_prefix(binary, size - 1)
+  end
+
+  defp utf8_suffix(binary, size) do
+    suffix = binary_part(binary, byte_size(binary) - size, size)
+    if String.valid?(suffix) or size == 0, do: suffix, else: utf8_suffix(binary, size - 1)
   end
 
   defp terminal?(_name, :all), do: true

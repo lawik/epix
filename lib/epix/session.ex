@@ -77,7 +77,8 @@ defmodule Epix.Session do
   `run/3` returns the tool's result and the model is not called again to comment on
   it. A list of names, or `:all` for headless one-shot use; default `[]`. Name only
   the acting tools if the model must read something first), `:temperature`,
-  `:max_tokens`,
+  `:max_tokens`, `:max_tool_result_bytes` (a longer tool result reaches the model
+  clipped to its head and tail, default 50_000),
   `:receive_timeout` (per-request HTTP timeout, ms, default 60_000), `:verbose`,
   `:system_prompt`, `:name`.
   """
