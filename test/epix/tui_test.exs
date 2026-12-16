@@ -69,6 +69,11 @@ defmodule Epix.TuiTest do
     state
   end
 
+  defp page_down(state) do
+    {state, []} = Tui.update({:scroll, :down}, state)
+    state
+  end
+
   defp with_messages(state, messages), do: %{state | chat: %{state.chat | messages: messages}}
 
   # Delivers messages the way the runtime does: a Solve update via handle_info.
@@ -334,32 +339,37 @@ defmodule Epix.TuiTest do
     end
 
     test "a page is half the screen height, shown in the status bar", %{state: state} do
+      # 40 rows in an 8-row transcript: the offset counts rows from the top.
       state = page_up(state)
-      assert state.scroll == 5
+      assert %{scroll_top: 27, follow: false} = state
       assert rendered(state) =~ "↑5 · 0tok"
 
       state = page_up(state)
-      assert state.scroll == 10
+      assert state.scroll_top == 22
+      assert rendered(state) =~ "↑10 · 0tok"
     end
 
     test "scrolling a transcript that fits on screen does nothing", %{state: state} do
       state = %{state | chat: %{state.chat | messages: [%{role: :user, text: "short"}]}}
       state = page_up(state)
-      assert state.scroll == 0
+      assert %{scroll_top: 0, follow: true} = state
       refute rendered(state) =~ "↑"
     end
 
-    test "resizing clamps the offset to what the new size can scroll", %{state: state} do
+    test "resizing keeps the top row and clamps it to what the new size can scroll", %{
+      state: state
+    } do
       state = state |> page_up() |> page_up()
-      assert state.scroll == 10
+      top_row = state |> Tui.view() |> texts() |> hd()
 
-      # A still-valid offset survives the resize.
+      # A still-valid offset survives the resize: the same row stays on top.
       {state, []} = Tui.update({:resize, 30, 8}, state)
-      assert state.scroll == 10
+      assert %{scroll_top: 22, follow: false} = state
+      assert state |> Tui.view() |> texts() |> hd() == top_row
 
       # 20 messages take 40 rows; a 60-row terminal shows them all.
       {state, []} = Tui.update({:resize, 40, 60}, state)
-      assert state.scroll == 0
+      assert %{scroll_top: 0, follow: true} = state
       out = rendered(state)
       assert out =~ "message number 1\n"
       assert out =~ "message number 20"
@@ -369,8 +379,75 @@ defmodule Epix.TuiTest do
     test "submitting jumps back to the live tail", %{state: state} do
       state = state |> page_up() |> type("next")
       {state, []} = Tui.update(:submit, state)
-      assert state.scroll == 0
+      assert state.follow
       assert rendered(state) =~ "message number 20"
+    end
+
+    test "a scrolled-back view holds still as new rows arrive", %{state: state} do
+      messages = state.chat.messages
+      state = state |> push(messages) |> page_up()
+      before = state |> Tui.view() |> texts() |> Enum.take(8)
+
+      more = for n <- 21..25, do: %{role: :user, text: "message number #{n}"}
+      state = push(state, messages ++ more)
+      lines = state |> Tui.view() |> texts()
+
+      assert Enum.take(lines, 8) == before
+      assert Enum.join(lines, "\n") =~ "↑15 · 0tok"
+      refute state.follow
+    end
+
+    test "following pins the view to the end as content grows", %{state: state} do
+      messages = state.chat.messages
+      state = push(state, messages)
+      state = push(state, messages ++ [%{role: :user, text: "message number 21"}])
+
+      assert state.follow
+      out = rendered(state)
+      assert out =~ "message number 21"
+      refute out =~ "↑"
+    end
+
+    test "paging back down to the end follows again", %{state: state} do
+      messages = state.chat.messages
+      state = state |> push(messages) |> page_up() |> page_up()
+      refute state.follow
+
+      state = page_down(state)
+      refute state.follow
+      state = page_down(state)
+      assert state.follow
+
+      state = push(state, messages ++ [%{role: :user, text: "message number 21"}])
+      assert rendered(state) =~ "message number 21"
+    end
+
+    test "Ctrl+O re-clamps the offset to the new transcript length", %{state: state} do
+      # 20 rows of messages, then a tool of 32 rows expanded, 9 collapsed.
+      code = Enum.map_join(1..30, "\n", &"line #{&1}")
+      tool = %{role: :tool, name: "t", code: code, result: nil, ok: nil, done: false}
+      messages = Enum.take(state.chat.messages, 10) ++ [tool]
+      {state, []} = Tui.update(:toggle_expand, push(state, messages))
+
+      # Scrolled to the top, collapsing keeps the top row in place.
+      state = Enum.reduce(1..20, state, fn _, state -> page_up(state) end)
+      {state, []} = Tui.update(:toggle_expand, state)
+      lines = state |> Tui.view() |> texts()
+      assert hd(lines) == "» message number 1"
+      assert Enum.join(lines, "\n") =~ "↑21 · 0tok"
+
+      # Following, expanding stays pinned to the end.
+      state = Enum.reduce(1..20, state, fn _, state -> page_down(state) end)
+      {state, []} = Tui.update(:toggle_expand, state)
+      assert state.follow
+      assert rendered(state) =~ "line 30"
+
+      # A page back from the end, collapsing clamps to the new end and follows.
+      state = page_up(state)
+      assert %{scroll_top: 39, follow: false} = state
+      {state, []} = Tui.update(:toggle_expand, state)
+      assert %{scroll_top: 21, follow: true} = state
+      refute rendered(state) =~ "↑"
     end
   end
 
@@ -575,7 +652,7 @@ defmodule Epix.TuiTest do
           state
         end)
 
-      assert state.scroll == 0
+      assert state.follow
       assert rendered(state) =~ "message number 20"
     end
   end

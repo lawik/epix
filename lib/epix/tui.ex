@@ -22,8 +22,8 @@ defmodule Epix.Tui do
   Keys: Enter submits (steers the run when one is active), Esc cancels the
   in-flight run, Ctrl+C quits. Arrows/Home/End (or Ctrl+A/Ctrl+E) edit the
   draft, Up/Down recall input history, PageUp/PageDown scroll the transcript
-  (PageDown to the bottom resumes following), Ctrl+O toggles full tool
-  code/output.
+  (a scrolled-back view holds still as output arrives; PageDown to the bottom
+  resumes following), Ctrl+O toggles full tool code/output.
   """
 
   use TermUI.Elm
@@ -77,7 +77,8 @@ defmodule Epix.Tui do
       history: [],
       hist_idx: nil,
       stash: "",
-      scroll: 0,
+      scroll_top: 0,
+      follow: true,
       expanded: false,
       rendered: [],
       width: width,
@@ -136,22 +137,31 @@ defmodule Epix.Tui do
   defp key_msg(key, false, []) when is_binary(key), do: {:char, key}
   defp key_msg(_key, _ctrl, _mods), do: nil
 
+  # Every message ends in relayout/1, as every frame does in pi's
+  # ScrollView.updateLayout(): a new width, expanded tool output or a draft that
+  # wraps to more or fewer rows changes the layout, and the offset is re-clamped
+  # against it.
   @impl TermUI.Elm
-  def update({:char, char}, state), do: {insert(state, char), []}
+  def update(msg, state) do
+    {state, commands} = apply_msg(msg, state)
+    {relayout(state), commands}
+  end
 
-  def update({:paste, content}, state) do
+  defp apply_msg({:char, char}, state), do: {insert(state, char), []}
+
+  defp apply_msg({:paste, content}, state) do
     {insert(state, content |> normalize() |> String.replace("\n", " ")), []}
   end
 
-  def update(:backspace, %{cursor: 0} = state), do: {state, []}
+  defp apply_msg(:backspace, %{cursor: 0} = state), do: {state, []}
 
-  def update(:backspace, state) do
+  defp apply_msg(:backspace, state) do
     {before, aft} = split_input(state)
     input = Enum.join(Enum.drop(before, -1)) <> Enum.join(aft)
     {%{state | input: input, cursor: state.cursor - 1, hist_idx: nil}, []}
   end
 
-  def update(:delete, state) do
+  defp apply_msg(:delete, state) do
     {before, aft} = split_input(state)
 
     case aft do
@@ -160,42 +170,46 @@ defmodule Epix.Tui do
     end
   end
 
-  def update({:move, delta}, state) do
+  defp apply_msg({:move, delta}, state) do
     {%{state | cursor: clamp(state.cursor + delta, 0, String.length(state.input))}, []}
   end
 
-  def update(:cursor_home, state), do: {%{state | cursor: 0}, []}
-  def update(:cursor_end, state), do: {%{state | cursor: String.length(state.input)}, []}
+  defp apply_msg(:cursor_home, state), do: {%{state | cursor: 0}, []}
+  defp apply_msg(:cursor_end, state), do: {%{state | cursor: String.length(state.input)}, []}
 
-  def update({:history, :prev}, %{history: []} = state), do: {state, []}
+  defp apply_msg({:history, :prev}, %{history: []} = state), do: {state, []}
 
-  def update({:history, :prev}, %{hist_idx: nil} = state) do
+  defp apply_msg({:history, :prev}, %{hist_idx: nil} = state) do
     {recall(%{state | stash: state.input}, 0), []}
   end
 
-  def update({:history, :prev}, %{hist_idx: idx} = state) do
+  defp apply_msg({:history, :prev}, %{hist_idx: idx} = state) do
     if idx < length(state.history) - 1, do: {recall(state, idx + 1), []}, else: {state, []}
   end
 
-  def update({:history, :next}, %{hist_idx: nil} = state), do: {state, []}
+  defp apply_msg({:history, :next}, %{hist_idx: nil} = state), do: {state, []}
 
-  def update({:history, :next}, %{hist_idx: 0} = state) do
+  defp apply_msg({:history, :next}, %{hist_idx: 0} = state) do
     stash = state.stash
 
     {%{state | hist_idx: nil, stash: "", input: stash, cursor: String.length(stash)}, []}
   end
 
-  def update({:history, :next}, %{hist_idx: idx} = state), do: {recall(state, idx - 1), []}
+  defp apply_msg({:history, :next}, %{hist_idx: idx} = state), do: {recall(state, idx - 1), []}
 
-  def update({:scroll, direction}, state) do
+  # Scrolling starts from the end while following, stops at either end, and
+  # follows again once it reaches the end.
+  defp apply_msg({:scroll, direction}, state) do
     page = max(div(state.height, 2), 1)
-    delta = if direction == :up, do: page, else: -page
-    {%{state | scroll: clamp(state.scroll + delta, 0, max_scroll(state))}, []}
+    delta = if direction == :up, do: -page, else: page
+    max_top = max_scroll(state)
+    top = clamp(top_row(state, max_top) + delta, 0, max_top)
+    {%{state | scroll_top: top, follow: top == max_top}, []}
   end
 
-  def update(:toggle_expand, state), do: {relayout(%{state | expanded: not state.expanded}), []}
+  defp apply_msg(:toggle_expand, state), do: {%{state | expanded: not state.expanded}, []}
 
-  def update(:submit, state) do
+  defp apply_msg(:submit, state) do
     case String.trim(state.input) do
       "" ->
         {state, []}
@@ -211,7 +225,7 @@ defmodule Epix.Tui do
           state
           | input: "",
             cursor: 0,
-            scroll: 0,
+            follow: true,
             history: Enum.take(history, @history_cap),
             hist_idx: nil,
             stash: ""
@@ -221,19 +235,18 @@ defmodule Epix.Tui do
     end
   end
 
-  def update(:cancel, state) do
+  defp apply_msg(:cancel, state) do
     Solve.dispatch(state.app, :chat, :cancel, %{})
     {state, []}
   end
 
-  def update({:resize, width, height}, state) do
-    state = relayout(%{state | width: width, height: height})
-    {%{state | scroll: clamp(state.scroll, 0, max_scroll(state))}, []}
+  defp apply_msg({:resize, width, height}, state) do
+    {%{state | width: width, height: height}, []}
   end
 
-  def update(:quit, state), do: {state, [:quit]}
+  defp apply_msg(:quit, state), do: {state, [:quit]}
 
-  def update(_msg, state), do: {state, []}
+  defp apply_msg(_msg, state), do: {state, []}
 
   defp recall(state, idx) do
     text = Enum.at(state.history, idx)
@@ -295,15 +308,13 @@ defmodule Epix.Tui do
   @impl TermUI.Elm
   def view(%{width: width} = state) do
     {transcript_height, status_height, input} = frame(state)
-
-    visible =
-      state
-      |> transcript_rows()
-      |> Enum.drop(-state.scroll)
-      |> Enum.take(-transcript_height)
+    transcript = transcript_rows(state)
+    max_top = max(length(transcript) - transcript_height, 0)
+    top = top_row(state, max_top)
+    visible = transcript |> Enum.drop(top) |> Enum.take(transcript_height)
 
     padding = List.duplicate([{"", nil}], transcript_height - length(visible))
-    status = List.duplicate(status_row(state, width), status_height)
+    status = List.duplicate(status_row(state, width, max_top - top), status_height)
     rows = padding ++ visible ++ status ++ Enum.map(input, &[{&1, nil}])
 
     stack(:vertical, Enum.map(rows, &Markdown.render_line_to_node/1))
@@ -325,12 +336,26 @@ defmodule Epix.Tui do
   # --- transcript (each row is a styled line: a list of {text, style} spans) ---
 
   # `rendered` caches each message's rows, in transcript order, as {key, rows}.
-  # relayout/1 refreshes it whenever messages, width or expansion change
-  # (handle_info/2, resize, Ctrl+O), so view/1 and max_scroll/1 only look rows
-  # up. A message renders again only when its key changed, such as the one
-  # still streaming. Entries match by position: the projection only appends
-  # messages or updates them in place.
-  defp relayout(state), do: %{state | rendered: render_messages(state)}
+  # relayout/1 refreshes it after every update/2 and handle_info/2, so view/1
+  # and max_scroll/1 only look rows up. A message renders again only when its
+  # key changed, such as the one still streaming. Entries match by position:
+  # the projection only appends messages or updates them in place.
+  #
+  # Then, like pi's ScrollView.updateLayout(), it re-clamps the scroll offset,
+  # counted in rows from the top: following pins the view to the end as
+  # content grows, a scrolled-back view keeps its top row (clamped to what can
+  # scroll), and reaching the end follows again.
+  defp relayout(state) do
+    state = %{state | rendered: render_messages(state)}
+    max_top = max_scroll(state)
+    top = top_row(state, max_top)
+    %{state | scroll_top: top, follow: top == max_top}
+  end
+
+  # The first transcript row on screen. view/1 asks too, so that a transcript
+  # set without update/2 or handle_info/2 still shows its end while following.
+  defp top_row(%{follow: true}, max_top), do: max_top
+  defp top_row(%{scroll_top: top}, max_top), do: min(top, max_top)
 
   defp transcript_rows(state) do
     state |> render_messages() |> Enum.flat_map(fn {_key, rows} -> rows end)
@@ -416,13 +441,13 @@ defmodule Epix.Tui do
 
   # --- chrome ---
 
-  defp status_row(%{chat: chat} = state, width) do
+  defp status_row(%{chat: chat} = state, width, below) do
     left = " #{status_label(chat.status)}"
 
     right =
       [
         if(state.expanded, do: "≡ full", else: nil),
-        if(state.scroll > 0, do: "↑#{state.scroll}", else: nil),
+        if(below > 0, do: "↑#{below}", else: nil),
         "#{chat.tokens}tok "
       ]
       |> Enum.reject(&is_nil/1)
