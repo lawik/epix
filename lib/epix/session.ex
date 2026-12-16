@@ -80,7 +80,9 @@ defmodule Epix.Session do
   `:max_tokens`, `:max_tool_result_bytes` (a longer tool result reaches the model
   clipped to its head and tail, default 50_000),
   `:receive_timeout` (per-request HTTP timeout, ms, default 60_000), `:verbose`,
-  `:system_prompt`, `:name`.
+  `:system_prompt`, `:api_docs` (`:full`, the default, puts every Lua table's
+  docs in the system prompt; `:index` only a line per table, the model reading
+  the rest with `api("name")`), `:name`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
@@ -183,7 +185,8 @@ defmodule Epix.Session do
           web: is_list(opts[:web]),
           git: caps.git,
           fs: caps.fs,
-          apis: Api.normalize(opts[:apis])
+          apis: Api.normalize(opts[:apis]),
+          api_docs: Keyword.get(opts, :api_docs, :full)
         )
 
     # The session's own storage backend (its own CubDB), separate from any kv.

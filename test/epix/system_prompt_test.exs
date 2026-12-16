@@ -88,4 +88,21 @@ defmodule Epix.SystemPromptTest do
     assert prompt =~ "fs.namespaces()"
     refute SystemPrompt.build(fs: false) =~ "fs.write"
   end
+
+  describe "api_docs: :index" do
+    test "lists each table in one line instead of its docs" do
+      prompt = SystemPrompt.build(storage: true, fs: true, api_docs: :index)
+
+      assert prompt =~ "- `kv` — persistent key-value storage, in namespaces"
+      assert prompt =~ "- `fs` — files in namespaces"
+      assert prompt =~ ~s<print(api("name"))>
+      refute prompt =~ "kv.get"
+      refute prompt =~ "fs.write"
+      assert String.length(prompt) < String.length(SystemPrompt.build(storage: true, fs: true))
+    end
+
+    test "the full docs mention api() too" do
+      assert SystemPrompt.build() =~ ~s<print(api("name"))>
+    end
+  end
 end

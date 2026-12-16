@@ -106,6 +106,47 @@ defmodule Epix.Lua.RuntimeTest do
     end
   end
 
+  describe "discovery and forgiving names" do
+    test "api() is the index of the run's tables, api(name) one table's docs" do
+      assert {:ok, index} = Runtime.eval("return api()")
+      assert Jason.decode!(index) =~ "- `bytes` — binary data"
+
+      assert {:ok, "`time`:" <> rest} = Runtime.eval(~s<print(api("Time"))>)
+      assert rest =~ "time.now()"
+    end
+
+    test "the index lists the capabilities this run has" do
+      assert {:ok, index} = Runtime.eval("return api()", %{web: []})
+      assert index =~ "- `web` — search the live web"
+      refute index =~ "`kv`"
+    end
+
+    test "a member differing only in case or punctuation is that member" do
+      assert Runtime.eval("return time.Now() == time.now()") == {:ok, "true"}
+      assert Runtime.eval("return bytes.HEX('a')") == {:ok, ~s<"61">}
+    end
+
+    test "a global spelled like an API table is that table" do
+      assert Runtime.eval("return Time.now() > 0") == {:ok, "true"}
+    end
+
+    test "a missing member says what the table has, without a position in epix's code" do
+      assert {:error, message} = Runtime.eval("return time.nwo()")
+
+      assert message ==
+               ~s<Lua runtime error: time.nwo does not exist. time has: now. print(api("time")) shows how to use them.>
+    end
+
+    test "the error can be caught, and other lookups keep Lua's nil" do
+      assert {:ok, json} =
+               Runtime.eval("local ok, e = pcall(function() return time.x end) return {ok, e}")
+
+      assert [false, "time.x does not exist." <> _] = Jason.decode!(json)
+      assert Runtime.eval("return undefined_global == nil") == {:ok, "true"}
+      assert Runtime.eval("local t = {} return t.missing == nil") == {:ok, "true"}
+    end
+  end
+
   describe "print" do
     test "goes to the model, ahead of the return value" do
       assert Runtime.eval("print('a', 1, nil, true) print('b') return {1, 2}") ==

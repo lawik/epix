@@ -33,6 +33,14 @@ defmodule Epix.Lua.Api do
   An installed function runs inside the sandbox process. Raise
   `Lua.RuntimeException` for errors the model should see; any other exception is
   reported to the model generically so host internals do not leak.
+
+  Implement the optional `summary/1` to give the table its own entry in the
+  index the model sees (`api()` in Lua, and the prompt with `api_docs:
+  :index`), with `print(api("led"))` returning its docs. Without it, the docs
+  are listed under a shared `host` entry.
+
+      @impl true
+      def summary(_arg), do: {"led", "the status LED"}
   """
 
   @doc "Installs the API's table(s) into a fresh Lua state."
@@ -40,6 +48,14 @@ defmodule Epix.Lua.Api do
 
   @doc "Markdown describing the API for the system prompt (one list item per function)."
   @callback docs(arg :: term()) :: String.t()
+
+  @doc """
+  The table's name and a one-line summary for the index, or nil to be listed
+  under `host`.
+  """
+  @callback summary(arg :: term()) :: {String.t(), String.t()} | nil
+
+  @optional_callbacks summary: 1
 
   @type spec :: {module(), term()}
 

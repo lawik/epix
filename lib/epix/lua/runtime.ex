@@ -17,6 +17,16 @@ defmodule Epix.Lua.Runtime do
   Each surfaces as an ordinary Lua runtime error the model can read and react to
   (and, being catchable, is recoverable with `pcall` inside the script).
 
+  ## Discovery and forgiving names
+
+  `api()` lists the run's API tables in one line each, and `api("fs")` returns
+  one table's docs (`Epix.Lua.Catalog`), so the model can look up what the
+  prompt only indexes. A member read from an API table that differs from one
+  member only in case or punctuation is that member (`time.Now()` is
+  `time.now()`), as is a global spelled like an API table (`Time`); reading a
+  member that does not exist raises an error that lists the table's members,
+  instead of Lua's "attempt to call a nil value".
+
   ## Output
 
   `print` goes to the model, not the host's stdout: what a run prints comes back
@@ -25,7 +35,7 @@ defmodule Epix.Lua.Runtime do
   #{div(64 * 1024, 1024)} KiB it prints and says how much it dropped.
   """
 
-  alias Epix.Lua.{Api, BytesApi, FsApi, GitApi, KvApi, TimeApi, WebApi}
+  alias Epix.Lua.{Api, BytesApi, Catalog, FsApi, GitApi, KvApi, TimeApi, WebApi}
 
   @type result :: {:ok, String.t()} | {:error, String.t()}
 
@@ -40,6 +50,46 @@ defmodule Epix.Lua.Runtime do
   # Replaces the stdlib `print` (which writes to the host's stdout) with one that
   # formats like Lua's, via `tostring`, and hands the line to the host. The host
   # function is reachable only through the closure.
+  # Chunks epix compiles into every VM; errors raised in them say only what went
+  # wrong, not where in this code (the model did not write it).
+  @source "epix-api"
+
+  # Every global table but the standard libraries is an API table: its unknown
+  # members raise with the list of members, a member differing only in case or
+  # punctuation resolves to it, and so does a global spelled like an API table.
+  @forgiving_lua """
+  do
+    local std = {string = true, table = true, math = true, utf8 = true, coroutine = true,
+      _G = true, os = true, io = true, debug = true, package = true}
+    local lower, gsub, sub, sort, concat = string.lower, string.gsub, string.sub, table.sort, table.concat
+    local function norm(s) return (gsub(lower(s), "[%p%s]", "")) end
+    local apis = {}
+    for name, t in pairs(_G) do
+      if type(t) == "table" and not std[name] and sub(name, 1, 2) ~= "__" then apis[name] = t end
+    end
+    for name, t in pairs(apis) do
+      setmetatable(t, {__index = function(tbl, key)
+        if type(key) ~= "string" then return nil end
+        local want, hit, count, members = norm(key), nil, 0, {}
+        for k in pairs(tbl) do
+          members[#members + 1] = k
+          if norm(k) == want then hit, count = k, count + 1 end
+        end
+        if count == 1 then return rawget(tbl, hit) end
+        sort(members)
+        error(name .. "." .. key .. " does not exist. " .. name .. " has: " ..
+          concat(members, ", ") .. '. print(api("' .. name .. '")) shows how to use them.', 0)
+      end})
+    end
+    setmetatable(_G, {__index = function(_, key)
+      if type(key) ~= "string" then return nil end
+      local want = norm(key)
+      for name, t in pairs(apis) do if norm(name) == want then return t end end
+      return nil
+    end})
+  end
+  """
+
   @print_lua """
   do
     local emit, tostring, select, concat = __epix_print, tostring, select, table.concat
@@ -116,8 +166,13 @@ defmodule Epix.Lua.Runtime do
     run(ctx, fn -> Lua.eval!(lua, script) end)
   end
 
-  defp build(nil),
-    do: Lua.new(@limits) |> install_print() |> TimeApi.install() |> BytesApi.install()
+  defp build(nil) do
+    Lua.new(@limits)
+    |> install_print()
+    |> TimeApi.install()
+    |> BytesApi.install()
+    |> install_discovery(Catalog.entries())
+  end
 
   defp build(ctx) when is_map(ctx) do
     @limits
@@ -131,7 +186,30 @@ defmodule Epix.Lua.Runtime do
     |> maybe_install_git(ctx)
     |> maybe_install_fs(ctx)
     |> Api.install_all(Map.get(ctx, :apis, []))
+    |> install_discovery(catalog(ctx))
   end
+
+  # The tables this run has, as the maybe_install_* functions decide.
+  defp catalog(ctx) do
+    git? = Epix.Git.available?()
+
+    Catalog.entries(
+      storage: Map.get(ctx, :store) != nil,
+      web: is_list(Map.get(ctx, :web)),
+      git: git? and is_map(ctx[:git]) and map_size(ctx[:git]) > 0,
+      fs: git? and match?(%{root: root} when is_binary(root), ctx[:fs]),
+      apis: Map.get(ctx, :apis, [])
+    )
+  end
+
+  defp install_discovery(lua, entries) do
+    lua = Lua.set!(lua, [:api], fn args -> [Catalog.lookup(entries, api_name(args))] end)
+    {_, lua} = Lua.eval!(lua, @forgiving_lua, source: @source)
+    lua
+  end
+
+  defp api_name([name | _]) when is_binary(name), do: name
+  defp api_name(_args), do: nil
 
   defp maybe_install_kv(lua, %{store: store, namespaces: namespaces}) when not is_nil(store),
     do: KvApi.install(lua, %{store: store, namespaces: namespaces})
@@ -161,7 +239,7 @@ defmodule Epix.Lua.Runtime do
 
   defp install_print(lua) do
     lua = Lua.set!(lua, [:__epix_print], fn [line] -> collect(line) end)
-    {_, lua} = Lua.eval!(lua, @print_lua)
+    {_, lua} = Lua.eval!(lua, @print_lua, source: @source)
     lua
   end
 
@@ -237,7 +315,7 @@ defmodule Epix.Lua.Runtime do
   defp runtime_message(%Lua.RuntimeException{original: original} = e) do
     if is_exception(original) and not lua_error?(original),
       do: @host_failure,
-      else: Exception.message(e)
+      else: e |> Exception.message() |> String.replace(~r/ \(at #{@source}:\d+\)/, "")
   end
 
   defp lua_error?(%module{}), do: String.starts_with?(Atom.to_string(module), "Elixir.Lua.")

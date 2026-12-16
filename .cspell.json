@@ -65,6 +65,10 @@
     "tostring",
     "throttl",
     "econnreset",
-    "ehostunreach"
+    "ehostunreach",
+    "hexdumps",
+    "gsub",
+    "setmetatable",
+    "rawget"
   ]
 }
