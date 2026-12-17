@@ -22,7 +22,7 @@ defmodule Epix.Backend.ReqLLM do
       tools: config.tools,
       api_key: config.api_key,
       temperature: config.temperature,
-      max_tokens: config.max_tokens,
+      max_tokens: Config.max_tokens(config),
       receive_timeout: config.receive_timeout
     )
   rescue

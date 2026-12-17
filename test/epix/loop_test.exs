@@ -257,6 +257,42 @@ defmodule Epix.LoopTest do
     end
   end
 
+  describe "Config window and reply budget" do
+    test "come from the model's catalog limits when unset" do
+      config = %Config{model: %{limits: %{context: 200_000, output: 8_192}}}
+      assert Config.context_window(config) == 200_000
+      assert Config.max_tokens(config) == 8_192
+      assert Config.summary_max_tokens(config) == 8_192
+      assert Config.compaction_limit(config) == trunc((200_000 - 8_192) * 0.8)
+    end
+
+    test "cap the reply at 16_384 tokens and a quarter of the window" do
+      assert Config.max_tokens(%Config{model: %{limits: %{context: 400_000, output: 128_000}}}) ==
+               16_384
+
+      assert Config.max_tokens(%Config{model: %{limits: %{context: 8_192, output: 8_192}}}) ==
+               2_048
+    end
+
+    test "fall back for a model with no catalog limits" do
+      for model <- [nil, %{limits: nil}, %{limits: %{context: nil, output: nil}}, %{id: "local"}] do
+        config = %Config{model: model}
+        assert Config.context_window(config) == 128_000
+        assert Config.max_tokens(config) == 16_384
+      end
+
+      assert Config.max_tokens(%Config{context_window: 4_096}) == 1_024
+    end
+
+    test "set values win, and resolve/1 fills in the rest" do
+      config = %Config{model: %{limits: %{context: 200_000, output: 64_000}}, max_tokens: 500}
+      assert %Config{context_window: 200_000, max_tokens: 500} = Config.resolve(config)
+
+      assert %Config{context_window: 32_000, max_tokens: 8_000} =
+               Config.resolve(%Config{context_window: 32_000})
+    end
+  end
+
   describe "Config compaction helpers" do
     test "the limit leaves room for the reply" do
       config = %Config{context_window: 10_000, max_tokens: 2_000, compaction_threshold: 0.5}
@@ -264,10 +300,9 @@ defmodule Epix.LoopTest do
       assert Config.compaction_limit(%{config | max_tokens: 20_000}) == 0
     end
 
-    test "summary budget and kept tokens derive from the window unless set" do
+    test "summary budget and kept tokens derive from the config unless set" do
       config = %Config{context_window: 128_000, max_tokens: 1_024}
-      assert Config.summary_max_tokens(config) == 4_096
-      assert Config.summary_max_tokens(%{config | context_window: 4_096}) == 1_024
+      assert Config.summary_max_tokens(config) == 1_024
       assert Config.summary_max_tokens(%{config | summary_max_tokens: 77}) == 77
       assert Config.compaction_keep_tokens(config) == 25_600
       assert Config.compaction_keep_tokens(%{config | compaction_keep_tokens: 9}) == 9

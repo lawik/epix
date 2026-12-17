@@ -222,6 +222,15 @@ defmodule Epix.Backend.ReqLLMTest do
       assert body["max_tokens"] == 64 or body["max_completion_tokens"] == 64
     end
 
+    test "with no max_tokens set, sends the budget derived from the window" do
+      base_url = start_server([text_stream(["ok"])])
+      config = config(base_url, context_window: 8_192)
+
+      assert {:ok, %Turn{text: "ok"}} = Backend.call(context("x"), config, ctx())
+      assert_received {:request, _line, body}
+      assert body["max_tokens"] == 2_048 or body["max_completion_tokens"] == 2_048
+    end
+
     test "a request that cannot be built is an error, not a crash" do
       config = %Config{model: nil, api_key: "k"}
 

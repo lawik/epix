@@ -419,11 +419,17 @@ defmodule Epix.SessionTest do
       end
 
       session =
-        start(model_fun: model_fun, context_window: 32_000, compaction_threshold: 0.01)
+        start(
+          model_fun: model_fun,
+          context_window: 32_000,
+          max_tokens: 1_000,
+          summary_max_tokens: 3_000,
+          compaction_threshold: 0.01
+        )
 
       assert {:ok, _} = Session.run(session, String.duplicate("a", 2_000))
       assert {:ok, _} = Session.run(session, "next")
-      assert_receive {:summary_budget, 4_000}
+      assert_receive {:summary_budget, 3_000}
     end
 
     test "a failing summarizer leaves the context as it was and the run goes on" do

@@ -90,7 +90,8 @@ defmodule Epix.Session do
   `run/3` returns the tool's result and the model is not called again to comment on
   it. A list of names, or `:all` for headless one-shot use; default `[]`. Name only
   the acting tools if the model must read something first), `:temperature`,
-  `:max_tokens`, `:max_tool_result_bytes` (a longer tool result reaches the model
+  `:max_tokens` and `:context_window` (default: from the model's catalog limits,
+  see `Epix.Loop.Config`), `:max_tool_result_bytes` (a longer tool result reaches the model
   clipped to its head and tail, default 50_000),
   `:receive_timeout` (per-request HTTP timeout, ms, default 60_000), `:verbose`,
   `:mcp` (MCP servers whose tools the model calls from Lua as
@@ -383,7 +384,9 @@ defmodule Epix.Session do
     end
   end
 
-  # Numeric/threshold defaults come from the Config struct; opts override them.
+  # Numeric/threshold defaults come from the Config struct, and the context window
+  # and reply budget from the model's catalog limits (Config.resolve/1); opts
+  # override them.
   # The model and api_key are NOT defaulted here: a session reads no global
   # configuration, so the caller passes them explicitly (a dev tool or test can
   # source them from the environment via `Epix.Model.from_env/0`). We only supply
@@ -395,6 +398,7 @@ defmodule Epix.Session do
     |> Keyword.put_new_lazy(:tools, &Tools.specs/0)
     |> Keyword.put_new(:tool_execution, :sequential)
     |> then(&struct(Config, &1))
+    |> Config.resolve()
   end
 
   defp model_id(model) when is_struct(model), do: Map.get(model, :id)
@@ -716,7 +720,7 @@ defmodule Epix.Session do
   # what the summary and the instructions leave, at a conservative 3 characters
   # per token.
   defp transcript_chars(config, summary_tokens),
-    do: max((config.context_window - summary_tokens - 500) * 3, 2_000)
+    do: max((Config.context_window(config) - summary_tokens - 500) * 3, 2_000)
 
   # Keeps the most recent part of a transcript too long for the summarizer.
   defp cap_transcript(text, max_chars) do
