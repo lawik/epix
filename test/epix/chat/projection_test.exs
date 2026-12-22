@@ -138,6 +138,13 @@ defmodule Epix.Chat.ProjectionTest do
     assert "✗ :timeout" in state.log
   end
 
+  test "finish at the step limit says so in words", %{state: state} do
+    state = Projection.finish(state, {:error, {:max_steps, 8}})
+
+    assert [%{role: :error, text: "stopped: the step limit was reached after 8 steps" <> _}] =
+             state.messages
+  end
+
   test "compaction, cancellation and steering land in the log", %{state: state} do
     state =
       state

@@ -88,8 +88,8 @@ defmodule Epix.ModelStream do
     %Turn{
       message: resp.message,
       tool_calls: Response.tool_calls(resp),
-      # A tool-call-only turn has empty content; normalize "" to nil so a
-      # max_steps halt surfaces {:ok, nil} rather than masking it as {:ok, ""}.
+      # A tool-call-only turn has empty content; normalize "" to nil so a turn
+      # with no text reads as nil rather than "".
       text: blank_to_nil(Response.text(resp)),
       finish_reason: Response.finish_reason(resp),
       usage: Response.usage(resp)

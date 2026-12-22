@@ -222,6 +222,17 @@ defmodule Epix.SessionTest do
                Session.run(session, "loop", details: true)
     end
 
+    test "without details, a run that hit the step limit is an error" do
+      call = tool_call("c1", "lua_list_tools", "{}")
+      session = start(model_fun: fn _c, _cfg, _r -> {:ok, tool_turn([call])} end, max_steps: 2)
+
+      assert Session.run(session, "loop") == {:error, {:max_steps, 2}}
+
+      # The skipped calls were answered, so the session takes the next prompt.
+      assert %{role: :tool} = List.last(Session.context(session).messages)
+      assert {:error, {:max_steps, 2}} = Session.run(session, "again")
+    end
+
     test "leaves errors as they are" do
       session = start(model_fun: fn _c, _cfg, _r -> {:error, :boom} end)
       assert Session.run(session, "hi", details: true) == {:error, :boom}

@@ -157,9 +157,14 @@ defmodule Epix.Chat.Projection do
     state
     |> put_status(:idle)
     |> Map.put(:stream, nil)
-    |> add_message(%{role: :error, text: "error: #{inspect(reason)}"})
+    |> add_message(%{role: :error, text: error_text(reason)})
     |> add_log("✗ #{inspect(reason)}")
   end
+
+  defp error_text({:max_steps, steps}),
+    do: "stopped: the step limit was reached after #{steps} steps, before an answer"
+
+  defp error_text(reason), do: "error: #{inspect(reason)}"
 
   # The turn's full text is authoritative over accumulated deltas: a run that
   # streamed gets its message replaced in place, one that did not (or whose

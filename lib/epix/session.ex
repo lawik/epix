@@ -120,14 +120,19 @@ defmodule Epix.Session do
   Session owns the `:abort`/`:steering` machinery, so those are driven via
   `cancel/1`/`steer/2`, not options.
 
-  With `details: true` a successful run returns `{:ok, %{text: text, stop_reason:
-  reason, steps: n}}`, so a caller can tell an answer (`:stop`) from a run that hit
-  the step limit (`:max_steps`), a terminal tool (`:terminal_tool`) or the output
-  limit (`:length`).
+  Returns `{:ok, text}` for an answer, and `{:error, {:max_steps, steps}}` when the
+  run hit the step limit before the model answered (the calls it asked for last
+  are answered "not run", so the session can go on).
+
+  With `details: true` a run that did not fail returns `{:ok, %{text: text,
+  stop_reason: reason, steps: n}}`, so a caller can tell an answer (`:stop`) from a
+  run that hit the step limit (`:max_steps`, then not an error), a terminal tool
+  (`:terminal_tool`) or the output limit (`:length`).
   """
   @spec run(t(), String.t(), keyword()) ::
           Loop.result()
           | {:ok, %{text: String.t() | nil, stop_reason: atom() | nil, steps: non_neg_integer()}}
+          | {:error, {:max_steps, pos_integer()}}
           | {:error, :busy}
   def run(session, prompt, opts \\ []),
     do: GenServer.call(session, {:run, prompt, opts}, :infinity)
@@ -554,6 +559,9 @@ defmodule Epix.Session do
 
   defp reply({:ok, text}, final, true),
     do: {:ok, %{text: text, stop_reason: final.stop_reason, steps: final.step}}
+
+  defp reply({:ok, _text}, %{stop_reason: :max_steps, step: steps}, false),
+    do: {:error, {:max_steps, steps}}
 
   defp reply(result, _final, _details), do: result
 
